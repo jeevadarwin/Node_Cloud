@@ -1,0 +1,18 @@
+{
+  "host": "0.0.0.0",
+  "port": 8000,
+  "drives": {
+    "Storage_Main": "./storage",
+    "HDD_1": "E:/",
+    "HDD_2": "F:/"
+  },
+  "skip_scan_dirs": [
+    "$recycle.bin",
+    "system volume information",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "node_modules",
+    "build"
+  ]
+}
