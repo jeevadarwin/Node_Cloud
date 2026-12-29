@@ -1,7 +1,7 @@
 ================================================================================
 NODE CLOUD — COMPLETE PROJECT GUIDE, ARCHITECTURE & REFERENCE
 ================================================================================
-Workspace Root : A:\Projects\Server
+Workspace Root : <repo-root>
 License        : MIT (see LICENSE)
 Last Updated   : 2026-12-26
 
@@ -72,11 +72,10 @@ D. Automated Testing
 --------------------------------------------------------------------------------
 3. REPOSITORY FILE STRUCTURE
 --------------------------------------------------------------------------------
-A:\Projects\Server\
+<repo-root>/
 |-- main.py                          Thin CLI/headless server launcher (mutex + port guard)
 |-- tray.py                          Windows 11 native Win32 tray controller + ServerController
 |-- books.py                         Book indexing, cover extraction, and PyMuPDF PDF rendering
-|-- index.html                       Single-file browser Web UI served at GET /
 |-- Start_Node_Cloud_Tray.bat        Portable launcher (starts tray.py detached via pythonw)
 |-- Open_Admin_UI.bat                Opens http://127.0.0.1:8000/admin in default browser
 |-- config.example.json              Template configuration for GitHub users
@@ -362,7 +361,7 @@ A. Switching From Old Hidden Background Task to System Tray (Do Once):
      Stop-Process -Id 12076 -Force; Disable-ScheduledTask -TaskName "LocalMediaServer"
 
 B. Running & Using the Desktop Tray Controller:
-   1. Double-click A:\Projects\Server\Start_Node_Cloud_Tray.bat.
+   1. Double-click Start_Node_Cloud_Tray.bat in the repository root.
    2. A Node Cloud icon with a green status dot appears in the Windows 11
       notification area (check the ^ overflow arrow, and pin it in Windows
       Settings -> Personalization -> Taskbar -> Other system tray icons).
@@ -372,7 +371,7 @@ B. Running & Using the Desktop Tray Controller:
       * Disconnect Server / Connect Server (pauses/resumes without closing tray)
       * Restart Server (picks up config.json or code edits)
       * Copy Server URL (copies http://<LAN_IP>:8000 to clipboard)
-      * Open Data Folder (opens A:\Projects\Server\data)
+      * Open Data Folder (opens ./data)
       * Start with Windows (auto-starts tray cleanly on login)
       * Quit Node Cloud (cleanly stops server and removes tray icon)
 
@@ -404,7 +403,7 @@ Backend Syntax & Automated Tests:
   python -m pytest -v
 
 Flutter Analysis, Tests & Android APK Build:
-  cd A:\Projects\Server\mobile_app
+  cd mobile_app
   flutter analyze
   flutter test
   flutter build apk --release --split-per-abi

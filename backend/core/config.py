@@ -348,6 +348,26 @@ def _load_server_config() -> tuple[str, int, str, bool, str, bool, bool, dict[st
 PERSISTED_REMOTE_URL = REMOTE_URL
 
 
+def get_cors_allowed_origins() -> list[str]:
+    """Return explicit allowed CORS origins (never wildcard '*')."""
+    origins: list[str] = []
+    for scheme in ("http", "https"):
+        for host in ("127.0.0.1", "localhost", "[::1]"):
+            origins.append(f"{scheme}://{host}:{SERVER_PORT}")
+            origins.append(f"{scheme}://{host}")
+    if REMOTE_URL and REMOTE_URL.lower().startswith("https://"):
+        parsed = urlsplit(REMOTE_URL)
+        if parsed.scheme and parsed.netloc:
+            origins.append(f"{parsed.scheme}://{parsed.netloc}")
+    extra_env = os.environ.get("SERVER_CORS_ORIGINS", "").strip()
+    if extra_env:
+        for item in extra_env.split(","):
+            val = item.strip().rstrip("/")
+            if val and val != "*" and val not in origins:
+                origins.append(val)
+    return list(dict.fromkeys(origins))
+
+
 def get_drive_tier(drive: str) -> str:
     """Return 'fastest' or 'lower' for a configured drive."""
     if set(DRIVES.keys()) != set(DRIVE_TIERS.keys()):

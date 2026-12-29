@@ -57,7 +57,7 @@ def _send_multipart_signed(client, private, device_id, token, path, *, data, fil
         files=files,
         headers={"X-API-Key": token},
     )
-    body = request.content
+    body = request.read()
     request.headers.update(
         {
             "X-Auth-Body-SHA256": "STREAMING_MULTIPART",

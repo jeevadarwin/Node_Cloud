@@ -3,7 +3,7 @@
 An offline-first personal cloud server powered by **FastAPI + Uvicorn + SQLite** for Windows/PC and a **Flutter** client for Android and Web. Built to turn a laptop and external HDDs into a private, hotspot-friendly hub for files, photos, music, videos, e-books, and notes.
 
 > [!IMPORTANT]
-> **Trusted Network / Plain HTTP Notice:** By default the server binds to `0.0.0.0:8000` over plain HTTP for zero-config mobile hotspot and private home LAN streaming. Do **not** expose port `8000` directly to public Wi-Fi or the open internet without TLS: restrict `host` in `data/user/config.json` to your private LAN/hotspot interface IP, keep your Windows Firewall profile on **Private**, or front it with a **Tailscale** / HTTPS reverse proxy (Caddy/Nginx) for remote access.
+> **Network Binding & Firewall Guidance:** Use `localhost_only` (`127.0.0.1`) with an outbound HTTPS tunnel when on shared or untrusted Wi-Fi. When using `trusted_lan` (`0.0.0.0`) on a private home network or mobile hotspot, enable **HTTPS / TLS** in the Admin Dashboard, keep your Windows Firewall profile on **Private**, and never expose port `8000` directly to public Wi-Fi or the open internet without TLS.
 
 ---
 
@@ -71,6 +71,9 @@ winget install DenoLand.Deno
 ```powershell
 python main.py
 ```
+- **PC Admin Dashboard (Always Available):** Open `http://127.0.0.1:8000/admin` (or double-click [Open_Admin_UI.bat](Open_Admin_UI.bat)) on the host PC immediately after starting the server.
+- **Browser Web UI (`GET /`):** Requires building the Flutter web bundle (`cd mobile_app && flutter build web --release`). Without that build, `GET /` returns `404` while `/admin` and all `/api/*` endpoints remain available.
+- **Android Compatibility:** Works across all Android devices (Samsung, Google Pixel, Xiaomi, OnePlus, Vivo, iQOO, and stock Android) over HTTPS with certificate fingerprint pinning.
 
 #### System Tray (Windows)
 For a silent background icon in the Windows 11 notification area (no console window, built with zero extra third-party dependencies using Python's built-in `ctypes` + `winreg` so the project remains MIT-compatible):

@@ -400,7 +400,7 @@ class SettingsScreen extends StatelessWidget {
                           onTap: () => editUrl(
                             title: 'Local URL',
                             initial: em.localBaseUrl,
-                            hint: 'https://192.168.137.1:8000',
+                            hint: 'https://192.168.1.100:8000',
                             isLocal: true,
                           ),
                         ),

@@ -128,8 +128,9 @@ class _VideosScreenState extends State<VideosScreen> {
     final h = total ~/ 3600;
     final m = (total % 3600) ~/ 60;
     final s = total % 60;
-    if (h > 0)
+    if (h > 0) {
       return '$h:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+    }
     return '$m:${s.toString().padLeft(2, '0')}';
   }
 
@@ -1233,11 +1234,12 @@ class _VideoDetailScreenState extends State<VideoDetailScreen> {
   Future<void> _load() async {
     try {
       final d = await widget.api.getVideoDetail(widget.videoId);
-      if (mounted)
+      if (mounted) {
         setState(() {
           _video = d;
           _loading = false;
         });
+      }
     } catch (_) {
       if (mounted) setState(() => _loading = false);
     }
@@ -1655,8 +1657,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                   (res['playlist_url'] as String))
             : (res['playlist_url'] as String);
         rawUrl = widget.api.absoluteUrl(plPath);
-        if (startSec > 0)
+        if (startSec > 0) {
           _pendingSeekSec = 0.0; // FFmpeg already sought via -ss
+        }
       } catch (e) {
         if (mounted) {
           setState(() => _statusMessage = 'Transcode fallback: $e');

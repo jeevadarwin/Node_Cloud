@@ -155,6 +155,26 @@ void main() {
       }
       if (req.url.host == 'nodecloud.example.com') {
         uploadedHosts.add(req.url.host);
+        if (req.url.path == '/api/uploads/init') {
+          return http.Response(
+            jsonEncode({
+              'upload_id': 'up_test_1',
+              'chunk_size': 65536,
+              'received_bytes': 0,
+              'already_exists': false,
+            }),
+            200,
+          );
+        }
+        if (req.url.path.endsWith('/chunk')) {
+          return http.Response(
+            jsonEncode({'received_bytes': 1024}),
+            200,
+          );
+        }
+        if (req.url.path.endsWith('/complete')) {
+          return http.Response(jsonEncode({'ok': true}), 200);
+        }
         return http.Response(jsonEncode({'uploaded_count': 1}), 200);
       }
       return http.Response('err', 500);

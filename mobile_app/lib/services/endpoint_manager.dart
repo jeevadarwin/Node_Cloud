@@ -90,7 +90,7 @@ class EndpointManager extends ChangeNotifier {
       _activeBaseUrl = remoteBaseUrl;
       _routeMode = RouteMode.online;
     } else {
-      _activeBaseUrl = kIsWeb ? Uri.base.origin : 'http://192.168.1.100:8000';
+      _activeBaseUrl = kIsWeb ? Uri.base.origin : 'https://192.168.1.100:8000';
       _routeMode = kIsWeb ? RouteMode.lan : RouteMode.offline;
     }
   }

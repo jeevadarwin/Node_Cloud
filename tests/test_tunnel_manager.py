@@ -1,6 +1,8 @@
 import io
 import json
+import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -142,11 +144,18 @@ def test_tunnel_token_stored_in_secret_and_never_leaked(isolated_env, tmp_path: 
     assert body["has_cloudflared_token"] is True
     assert super_secret not in json.dumps(body)
 
-    # Verify secret lives in server_secret.json and NOT in config.json
+    # Verify secret lives in server_secret.json (DPAPI-protected on Windows) and NOT in config.json
     cfg_raw = isolated_env["cfg_path"].read_text(encoding="utf-8")
     secret_raw = isolated_env["secret_path"].read_text(encoding="utf-8")
+    secret_data = json.loads(secret_raw)
     assert super_secret not in cfg_raw
-    assert super_secret in secret_raw
+    assert secret_data.get("cloudflared_token")
+    if sys.platform == "win32" and os.environ.get("SERVER_DISABLE_DPAPI") != "1":
+        assert secret_data["cloudflared_token"].startswith("dpapi:")
+        assert super_secret not in secret_raw
+    else:
+        assert super_secret in secret_raw
+    assert auth_mod.get_cloudflared_token() == super_secret
 
     # GET /api/admin/tunnel/status and /api/admin/overview must never leak the token
     st_res = local_client.get("/api/admin/tunnel/status")

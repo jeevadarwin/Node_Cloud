@@ -183,13 +183,13 @@ def test_secondary_profile_thumbnails_and_cors_preflight(isolated_env):
     opt = remote.options(
         "/api/music/cover/9001",
         headers={
-            "Origin": "http://localhost:5000",
+            "Origin": "http://localhost:8000",
             "Access-Control-Request-Method": "GET",
             "Access-Control-Request-Headers": "X-API-Key",
         },
     )
     assert opt.status_code in (200, 204)
-    assert opt.headers.get("access-control-allow-origin") == "*"
+    assert opt.headers.get("access-control-allow-origin") == "http://localhost:8000"
 
     # Secondary non-owner read_only profile can fetch music cover, video thumb, and book cover with 200
     assert remote.get("/api/music/cover/9001", headers=sec_headers).status_code == 200

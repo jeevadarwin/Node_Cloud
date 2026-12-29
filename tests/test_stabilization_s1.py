@@ -146,7 +146,7 @@ def test_sanitized_401_reasons_never_log_raw_secrets(isolated_env, caplog):
     # Missing credentials
     r_miss = remote.get("/api/storage")
     assert r_miss.status_code == 401
-    assert r_miss.json()["reason"] == "missing_credentials"
+    assert r_miss.json()["reason"] == "missing_token"
 
     # Invalid token
     bad_tok = "super_secret_invalid_token_987654321"
@@ -161,7 +161,7 @@ def test_sanitized_401_reasons_never_log_raw_secrets(isolated_env, caplog):
     auth_mod.revoke_device_token(dev["id"])
     r_rev = remote.get("/api/storage", headers={"X-API-Key": rev_tok})
     assert r_rev.status_code == 401
-    assert r_rev.json()["reason"] == "device_revoked"
+    assert r_rev.json()["reason"] == "revoked_device"
 
 
 def test_sql_wildcard_folder_safety_move_rename_trash(isolated_env):

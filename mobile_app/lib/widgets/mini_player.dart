@@ -420,16 +420,26 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                   ),
                   onPressed: () => Navigator.pop(context),
                 ),
-                const Text(
-                  'NOW PLAYING',
-                  style: TextStyle(
-                    color: Colors.white70,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
+                const Expanded(
+                  child: Text(
+                    'NOW PLAYING',
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
+                Flexible(
+                  fit: FlexFit.loose,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
                   children: [
                     if ((track['rel_path'] as String? ?? '')
                             .toLowerCase()
@@ -528,6 +538,8 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                       },
                     ),
                   ],
+                ),
+                  ),
                 ),
               ],
             ),

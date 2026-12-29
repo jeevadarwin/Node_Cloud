@@ -339,7 +339,7 @@ class CloudApiClient {
            EndpointManager(
              localBaseUrl:
                  baseUrl ??
-                 (kIsWeb ? Uri.base.origin : 'http://192.168.1.100:8000'),
+                 (kIsWeb ? Uri.base.origin : 'https://192.168.1.100:8000'),
            ),
        apiToken = apiToken ?? '';
 
@@ -1178,7 +1178,7 @@ class CloudApiClient {
           preferredOctet >= 1 &&
           preferredOctet <= 254) {
         onStatus?.call('Probing $prefix.$preferredOctet...');
-        final fast = 'http://$prefix.$preferredOctet:8000';
+        final fast = 'https://$prefix.$preferredOctet:8000';
         if (await _probeServer(fast)) {
           await saveUrl(fast);
           return fast;
@@ -1205,7 +1205,7 @@ class CloudApiClient {
           }),
         );
         for (final ip in hits.whereType<String>()) {
-          final cand = 'http://$ip:8000';
+          final cand = 'https://$ip:8000';
           if (await _probeServer(cand)) {
             await saveUrl(cand);
             return cand;

@@ -110,6 +110,7 @@ def isolated_env(tmp_path: Path):
     db_mod.ensure_drive_roots()
 
     local_client = TestClient(app, client=("127.0.0.1", 51234))
+    local_client.headers["X-Admin-CSRF"] = auth_mod.get_admin_csrf_token()
     remote_client = TestClient(app, client=("192.168.1.55", 51234))
     _, token = auth_mod.mint_device_token("PytestPhone")
 

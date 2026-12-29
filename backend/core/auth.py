@@ -1,4 +1,5 @@
 import base64
+import ctypes
 import hashlib
 import hmac
 import ipaddress
@@ -7,12 +8,15 @@ import logging
 import os
 import re
 import secrets
+import subprocess
+import sys
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -49,15 +53,16 @@ _READ_ONLY_ALLOWED_POST = {
     "/api/auth/register-key",
     "/api/music/heartbeat",
     "/api/music/playback-state",
-    "/api/photos/check_existing",
-    "/api/cast/play",
-    "/api/cast/control",
 }
 _READ_ONLY_PROGRESS_RE = re.compile(r"^/api/(?:videos|books)/\d+/(?:progress|reading-session)$")
-_READ_ONLY_MUSIC_FAV_RE = re.compile(r"^/api/music/tracks/\d+/favorite$")
-_READ_ONLY_TRANSCODE_START_RE = re.compile(r"^/api/videos/\d+/transcode/start$")
-_READ_ONLY_TRANSCODE_STOP_RE = re.compile(r"^/api/videos/transcode/[^/]+$")
 _ADMIN_ONLY_GET_PREFIXES = ("/api/devices", "/api/audit", "/api/admin")
+
+_ADMIN_CSRF_TOKEN: str = secrets.token_urlsafe(32)
+
+
+def get_admin_csrf_token() -> str:
+    """Return the per-process CSRF token required for localhost admin mutations."""
+    return _ADMIN_CSRF_TOKEN
 
 _NO_STORE_EXACT = {"/api/storage", "/api/dashboard", "/api/search", "/api/download", "/api/files", "/api/audit", "/api/devices"}
 _NO_STORE_PREFIXES = ("/api/docs/", "/api/docs", "/api/admin/", "/api/admin", "/api/auth/")
@@ -142,6 +147,93 @@ def is_auth_enabled() -> bool:
     return os.environ.get("SERVER_DISABLE_AUTH", "").strip() != "1"
 
 
+_DPAPI_PREFIX = "dpapi:"
+_PROTECTED_SECRET_FIELDS = ("signing_secret", "sync_key", "cloudflared_token", "github_gist_token")
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def _dpapi_protect(plaintext: str) -> str:
+    """Protect a secret string using Windows DPAPI when available."""
+    if not plaintext or sys.platform != "win32" or os.environ.get("SERVER_DISABLE_DPAPI") == "1":
+        return plaintext
+    if plaintext.startswith(_DPAPI_PREFIX):
+        return plaintext
+    try:
+        raw = plaintext.encode("utf-8")
+        buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+        in_blob = _DataBlob(len(raw), buf)
+        out_blob = _DataBlob()
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        if not crypt32.CryptProtectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
+            return plaintext
+        try:
+            enc = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            return _DPAPI_PREFIX + base64.b64encode(enc).decode("ascii")
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return plaintext
+
+
+def _dpapi_unprotect(stored: str) -> str:
+    """Decrypt a DPAPI-protected secret string; falls back to raw value if unprefixed."""
+    if not stored or not stored.startswith(_DPAPI_PREFIX):
+        return stored
+    if sys.platform != "win32":
+        return ""
+    try:
+        enc = base64.b64decode(stored[len(_DPAPI_PREFIX):].encode("ascii"))
+        buf = (ctypes.c_ubyte * len(enc)).from_buffer_copy(enc)
+        in_blob = _DataBlob(len(enc), buf)
+        out_blob = _DataBlob()
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
+            return ""
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return ""
+
+
+def _restrict_secret_file_permissions(path: Path) -> None:
+    """Enforce owner-only permissions on the secret store file."""
+    try:
+        if os.name == "nt":
+            user = os.environ.get("USERDOMAIN", "")
+            acct = f"{user}\\{os.environ.get('USERNAME', '')}" if user and os.environ.get("USERNAME") else os.environ.get("USERNAME", "")
+            if acct:
+                subprocess.run(
+                    ["icacls", str(path), "/inheritance:r", "/grant:r", f"{acct}:(R,W)"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=5,
+                )
+        else:
+            os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
+def _write_secret_store(store: dict) -> None:
+    """Persist secret store with DPAPI-protected fields (on Windows) and owner-only ACLs."""
+    disk_store = dict(store)
+    for field in _PROTECTED_SECRET_FIELDS:
+        val = str(disk_store.get(field) or "")
+        if val:
+            disk_store[field] = _dpapi_protect(val)
+    SECRET_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SECRET_PATH.write_text(json.dumps(disk_store, indent=2), encoding="utf-8")
+    _restrict_secret_file_permissions(SECRET_PATH)
+
+
 def _load_or_upgrade_secret_store() -> dict[str, str]:
     global _SECRET_LOCK_CACHE
     now_str = _utc_iso()
@@ -157,14 +249,14 @@ def _load_or_upgrade_secret_store() -> dict[str, str]:
             except Exception:
                 existing_data = {}
 
-    signing_secret = str(existing_data.get("signing_secret") or "").strip()
+    signing_secret = _dpapi_unprotect(str(existing_data.get("signing_secret") or "").strip())
     primary_hash = str(existing_data.get("primary_token_hash") or "").strip()
     legacy_plain = str(existing_data.get("api_token") or "").strip()
     server_id = str(existing_data.get("server_id") or "").strip()
     server_name = str(existing_data.get("server_name") or "").strip() or "Node Cloud"
-    cloudflared_token = str(existing_data.get("cloudflared_token") or "").strip()
-    sync_key = str(existing_data.get("sync_key") or "").strip()
-    github_gist_token = str(existing_data.get("github_gist_token") or "").strip()
+    cloudflared_token = _dpapi_unprotect(str(existing_data.get("cloudflared_token") or "").strip())
+    sync_key = _dpapi_unprotect(str(existing_data.get("sync_key") or "").strip())
+    github_gist_token = _dpapi_unprotect(str(existing_data.get("github_gist_token") or "").strip())
     version = int(existing_data.get("version") or 1)
 
     dirty = False
@@ -215,8 +307,7 @@ def _load_or_upgrade_secret_store() -> dict[str, str]:
         store["github_gist_token"] = github_gist_token
         _RAW_SECRETS_IN_MEM.add(github_gist_token)
     if dirty or not target_path.exists():
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(json.dumps(store, indent=2), encoding="utf-8")
+        _write_secret_store(store)
 
     _RAW_SECRETS_IN_MEM.add(signing_secret)
     _RAW_SECRETS_IN_MEM.add(sync_key)
@@ -281,8 +372,7 @@ def set_github_gist_token(token: Optional[str]) -> bool:
         _RAW_SECRETS_IN_MEM.add(clean)
     else:
         store.pop("github_gist_token", None)
-    SECRET_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SECRET_PATH.write_text(json.dumps(store, indent=2), encoding="utf-8")
+    _write_secret_store(store)
     _SECRET_LOCK_CACHE = store
     return bool(clean)
 
@@ -297,8 +387,7 @@ def set_cloudflared_token(token: Optional[str]) -> bool:
         _RAW_SECRETS_IN_MEM.add(clean)
     else:
         store.pop("cloudflared_token", None)
-    SECRET_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SECRET_PATH.write_text(json.dumps(store, indent=2), encoding="utf-8")
+    _write_secret_store(store)
     _SECRET_LOCK_CACHE = store
     return bool(clean)
 
@@ -592,8 +681,7 @@ def rotate_all_tokens() -> dict:
     gh_tok = get_github_gist_token()
     if gh_tok:
         store["github_gist_token"] = gh_tok
-    SECRET_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SECRET_PATH.write_text(json.dumps(store, indent=2), encoding="utf-8")
+    _write_secret_store(store)
     _SECRET_LOCK_CACHE = store
 
     with _db_lock:
@@ -629,11 +717,7 @@ def _is_role_permitted(role: str, method: str, path: str) -> bool:
         if m == "POST" and (
             path in _READ_ONLY_ALLOWED_POST
             or bool(_READ_ONLY_PROGRESS_RE.match(path))
-            or bool(_READ_ONLY_MUSIC_FAV_RE.match(path))
-            or bool(_READ_ONLY_TRANSCODE_START_RE.match(path))
         ):
-            return True
-        if m == "DELETE" and bool(_READ_ONLY_TRANSCODE_STOP_RE.match(path)):
             return True
         return False
 
@@ -937,15 +1021,59 @@ def _verify_signature_for_device(
             conn.close()
 
 
+_LOCALHOST_HOSTNAMES = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+
+
+def _is_valid_localhost_host(request: Request) -> bool:
+    raw_host = (request.headers.get("host") or "").strip()
+    if not raw_host:
+        return True
+    try:
+        parsed = urlsplit(f"http://{raw_host}")
+        hostname = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
+    return hostname in _LOCALHOST_HOSTNAMES
+
+
+def _is_valid_localhost_origin(request: Request) -> bool:
+    origin = (request.headers.get("origin") or "").strip()
+    referer = (request.headers.get("referer") or "").strip()
+    candidate = origin or referer
+    if not candidate:
+        return True
+    try:
+        parsed = urlsplit(candidate)
+        return parsed.scheme in {"http", "https"} and (parsed.hostname or "").lower() in _LOCALHOST_HOSTNAMES
+    except ValueError:
+        return False
+
+
 async def api_token_auth_middleware(request: Request, call_next):
     if request.method == "OPTIONS":
         return await call_next(request)
     path = request.url.path
     if path == "/admin" or path.startswith("/api/admin"):
-        if not is_localhost_request(request):
+        if not is_localhost_request(request) or not _is_valid_localhost_host(request):
             resp = JSONResponse(status_code=403, content={"detail": "Forbidden: localhost only"})
             _apply_security_and_cache_headers(resp, path, None)
             return resp
+        if path.startswith("/api/admin") and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            if not _is_valid_localhost_origin(request):
+                resp = JSONResponse(
+                    status_code=403,
+                    content={"error": "invalid_origin", "detail": "Forbidden: cross-site admin request rejected"},
+                )
+                _apply_security_and_cache_headers(resp, path, None)
+                return resp
+            csrf_hdr = (request.headers.get("x-admin-csrf") or "").strip()
+            if not csrf_hdr or not hmac.compare_digest(csrf_hdr, _ADMIN_CSRF_TOKEN):
+                resp = JSONResponse(
+                    status_code=403,
+                    content={"error": "admin_csrf_failed", "detail": "Forbidden: missing or invalid admin CSRF token"},
+                )
+                _apply_security_and_cache_headers(resp, path, None)
+                return resp
         request.state.auth = {
             "device_id": None,
             "device_name": "Localhost Admin",

@@ -12,6 +12,7 @@ from backend.core.config import (
     TUNNEL_CONFIG,
     WEB_BUILD_DIR,
     ensure_default_drive_tiers_persisted,
+    get_cors_allowed_origins,
 )
 from backend.core.database import ensure_drive_roots, init_db
 from backend.routers import (
@@ -69,9 +70,9 @@ async def _handle_drive_offline(_request: Request, exc: DriveOfflineError):
 app.middleware("http")(api_token_auth_middleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_cors_allowed_origins(),
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=[
         "X-API-Key",
         "Authorization",
@@ -79,7 +80,12 @@ app.add_middleware(
         "Content-Type",
         "X-Chunk-Offset",
         "X-File-SHA256",
-        "*",
+        "X-Device-Id",
+        "X-Auth-Timestamp",
+        "X-Auth-Nonce",
+        "X-Auth-Signature",
+        "X-Auth-Body-SHA256",
+        "X-Admin-CSRF",
     ],
 )
 

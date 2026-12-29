@@ -1126,8 +1126,9 @@ class _MusicScreenState extends State<MusicScreen> {
                       onToggleSelect: () => setState(() {
                         if (_selectedLibraryTrackIds.contains(tid)) {
                           _selectedLibraryTrackIds.remove(tid);
-                          if (_selectedLibraryTrackIds.isEmpty)
+                          if (_selectedLibraryTrackIds.isEmpty) {
                             _selectingLibraryTracks = false;
+                          }
                         } else {
                           _selectingLibraryTracks = true;
                           _selectedLibraryTrackIds.add(tid);
@@ -1172,8 +1173,9 @@ class _MusicScreenState extends State<MusicScreen> {
             setState(() {
               if (_selectedLibraryTrackIds.contains(tid)) {
                 _selectedLibraryTrackIds.remove(tid);
-                if (_selectedLibraryTrackIds.isEmpty)
+                if (_selectedLibraryTrackIds.isEmpty) {
                   _selectingLibraryTracks = false;
+                }
               } else {
                 _selectingLibraryTracks = true;
                 _selectedLibraryTrackIds.add(tid);
@@ -1525,8 +1527,9 @@ class _MusicScreenState extends State<MusicScreen> {
                       setState(() {
                         if (_selectedPlaylistIds.contains(plId)) {
                           _selectedPlaylistIds.remove(plId);
-                          if (_selectedPlaylistIds.isEmpty)
+                          if (_selectedPlaylistIds.isEmpty) {
                             _selectingPlaylists = false;
+                          }
                         } else {
                           _selectingPlaylists = true;
                           _selectedPlaylistIds.add(plId);
@@ -2090,8 +2093,9 @@ class _MusicScreenState extends State<MusicScreen> {
             onToggleSelect: () => setState(() {
               if (_selectedPlaylistTrackIds.contains(tid)) {
                 _selectedPlaylistTrackIds.remove(tid);
-                if (_selectedPlaylistTrackIds.isEmpty)
+                if (_selectedPlaylistTrackIds.isEmpty) {
                   _selectingPlaylistTracks = false;
+                }
               } else {
                 _selectingPlaylistTracks = true;
                 _selectedPlaylistTrackIds.add(tid);

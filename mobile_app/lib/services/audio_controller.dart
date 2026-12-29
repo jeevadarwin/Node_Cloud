@@ -412,8 +412,9 @@ class AudioController extends ChangeNotifier {
         if (p != player ||
             _useMediaKit ||
             !_hasLoadedSource ||
-            _loadedSeq != _playSeq)
+            _loadedSeq != _playSeq) {
           return;
+        }
         position = pos;
         _updateLyricAndCompletion(pos);
         if (crossfadeSeconds > 0 &&
@@ -435,8 +436,9 @@ class AudioController extends ChangeNotifier {
         if (p != player ||
             _useMediaKit ||
             !_hasLoadedSource ||
-            _loadedSeq != _playSeq)
+            _loadedSeq != _playSeq) {
           return;
+        }
         if (dur != null) {
           duration = dur;
           if (_activeMediaItem != null && dur > Duration.zero) {
@@ -454,8 +456,9 @@ class AudioController extends ChangeNotifier {
             _useMediaKit ||
             _crossfading ||
             !_hasLoadedSource ||
-            _loadedSeq != _playSeq)
+            _loadedSeq != _playSeq) {
           return;
+        }
         if (idx != null && idx > 0 && _gaplessNextIndex != null) {
           unawaited(_handleGaplessAdvance());
         } else {
@@ -472,8 +475,9 @@ class AudioController extends ChangeNotifier {
             _useMediaKit ||
             _crossfading ||
             !_hasLoadedSource ||
-            _loadedSeq != _playSeq)
+            _loadedSeq != _playSeq) {
           return;
+        }
         final tag = seqState.currentSource?.tag;
         if (tag is MediaItem) {
           unawaited(_syncFromPlayerTag(tag, _playSeq));
@@ -693,8 +697,9 @@ class AudioController extends ChangeNotifier {
         if (!_useMediaKit ||
             _mkPlayer != p ||
             !_hasLoadedSource ||
-            _loadedSeq != _playSeq)
+            _loadedSeq != _playSeq) {
           return;
+        }
         position = pos;
         _updateLyricAndCompletion(pos);
         notifyListeners();
@@ -705,8 +710,9 @@ class AudioController extends ChangeNotifier {
         if (!_useMediaKit ||
             _mkPlayer != p ||
             !_hasLoadedSource ||
-            _loadedSeq != _playSeq)
+            _loadedSeq != _playSeq) {
           return;
+        }
         if (dur > Duration.zero) {
           duration = dur;
           if (_activeMediaItem != null) {
@@ -723,8 +729,9 @@ class AudioController extends ChangeNotifier {
         if (!_useMediaKit ||
             _mkPlayer != p ||
             !_hasLoadedSource ||
-            _loadedSeq != _playSeq)
+            _loadedSeq != _playSeq) {
           return;
+        }
         final wasPlaying = isPlaying;
         isPlaying = playing;
         if (playing) {
@@ -747,8 +754,9 @@ class AudioController extends ChangeNotifier {
         if (!_useMediaKit ||
             _mkPlayer != p ||
             !_hasLoadedSource ||
-            _loadedSeq != _playSeq)
+            _loadedSeq != _playSeq) {
           return;
+        }
         isLoading = buf;
         _syncPlaybackState();
         notifyListeners();
@@ -761,8 +769,9 @@ class AudioController extends ChangeNotifier {
         if (!_useMediaKit ||
             _mkPlayer != p ||
             !_hasLoadedSource ||
-            _loadedSeq != _playSeq)
+            _loadedSeq != _playSeq) {
           return;
+        }
         if (!done || prevDone || _handlingCompletion) return;
         _handlingCompletion = true;
         _flushHeartbeat();
@@ -1307,8 +1316,9 @@ class AudioController extends ChangeNotifier {
   void reorderQueue(int oldIndex, int newIndex) {
     if (oldIndex < 0 || oldIndex >= queue.length) return;
     if (newIndex > oldIndex) newIndex--;
-    if (newIndex < 0 || newIndex >= queue.length || oldIndex == newIndex)
+    if (newIndex < 0 || newIndex >= queue.length || oldIndex == newIndex) {
       return;
+    }
     final item = queue.removeAt(oldIndex);
     queue.insert(newIndex, item);
     if (currentIndex == oldIndex) {

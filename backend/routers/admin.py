@@ -18,6 +18,7 @@ from pydantic import BaseModel
 
 import backend.core.config as cfg_mod
 from backend.core.auth import (
+    get_admin_csrf_token,
     get_profile_by_id,
     get_server_identity,
     get_sync_key,
@@ -237,8 +238,12 @@ class OnlineSyncConfigRequest(BaseModel):
 async def serve_admin_ui():
     if not ADMIN_HTML.exists():
         raise HTTPException(status_code=404, detail="admin.html not found")
+    html = ADMIN_HTML.read_text(encoding="utf-8")
+    csrf_meta = f'<meta name="admin-csrf-token" content="{get_admin_csrf_token()}">'
+    if '<meta name="admin-csrf-token"' not in html:
+        html = html.replace("</head>", f"{csrf_meta}\n</head>", 1)
     return HTMLResponse(
-        content=ADMIN_HTML.read_text(encoding="utf-8"),
+        content=html,
         headers={"Cache-Control": "no-store"},
     )
 

@@ -287,6 +287,22 @@
 <div id="toast"></div>
 
 <script>
+(() => {
+  const _origFetch = window.fetch.bind(window);
+  window.fetch = (input, init = {}) => {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    const method = ((init && init.method) || 'GET').toUpperCase();
+    if (url.startsWith('/api/admin') && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      const csrf = document.querySelector('meta[name="admin-csrf-token"]')?.getAttribute('content') || '';
+      const headers = new Headers((init && init.headers) || {});
+      if (csrf && !headers.has('X-Admin-CSRF')) {
+        headers.set('X-Admin-CSRF', csrf);
+      }
+      return _origFetch(input, { ...init, headers });
+    }
+    return _origFetch(input, init);
+  };
+})();
 let drivesState = {};
 let driveTiersState = {};
 let profilesState = [];

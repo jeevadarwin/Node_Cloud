@@ -152,7 +152,7 @@ def test_token_expiration_and_renewal_with_grace_window(isolated_env):
     assert remote.get("/api/storage", headers={"X-API-Key": old_tok}).status_code == 401
     assert remote.get("/api/storage", headers={"X-API-Key": new_tok}).status_code == 200
 
-    # Expire primary token -> 401 token_expired
+    # Expire primary token -> 401 expired_token
     with db_mod.get_db() as conn:
         conn.execute(
             "UPDATE authorized_devices SET expires_at = ? WHERE id = ?",
@@ -161,7 +161,7 @@ def test_token_expiration_and_renewal_with_grace_window(isolated_env):
         conn.commit()
     expired_res = remote.get("/api/storage", headers={"X-API-Key": new_tok})
     assert expired_res.status_code == 401
-    assert expired_res.json().get("error") == "token_expired"
+    assert expired_res.json().get("error") == "expired_token"
 
 
 def test_private_cache_headers_and_nosniff(isolated_env):
