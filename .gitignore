@@ -1,5 +1,6 @@
 # Python
 __pycache__/
+.pytest_cache/
 *.py[cod]
 *$py.class
 .venv/
@@ -35,6 +36,7 @@ cookies.txt
 media.db
 media.db-*
 server.log
+*.log
 play_journal.jsonl
 failed_log.txt
 downloaded.txt
@@ -59,3 +61,17 @@ firebase_web/.firebaserc
 firebase_web/.agents/
 firebase_web/public/
 firebase_web/skills-lock.json
+
+# OS / editor / temporary clutter
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+Thumbs.db
+desktop.ini
+.DS_Store
+*.bak
+*.orig
+*.tmp
+*.part
+*.swp

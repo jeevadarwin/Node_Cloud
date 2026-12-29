@@ -9,3 +9,5 @@ EbookLib>=0.18
 beautifulsoup4>=4.12.0
 pymupdf>=1.24.0
 pypdf>=4.0.0
+qrcode>=7.4
+cryptography>=42.0

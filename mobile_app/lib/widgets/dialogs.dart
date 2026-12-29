@@ -1,7 +1,40 @@
 import 'dart:ui';
+
 import 'package:flutter/material.dart';
+
 import '../core/models.dart';
 import '../services/api_client.dart';
+import 'qr_scanner_screen.dart';
+
+void showUndoTrashSnackBar(
+  BuildContext context, {
+  required CloudApiClient api,
+  required int? trashId,
+  required String label,
+  Future<void> Function()? onRestored,
+}) {
+  if (!context.mounted) return;
+  final messenger = ScaffoldMessenger.of(context);
+  messenger.hideCurrentSnackBar();
+  messenger.showSnackBar(
+    SnackBar(
+      duration: const Duration(seconds: 6),
+      behavior: SnackBarBehavior.floating,
+      content: Text('Moved "$label" to Recycle Bin'),
+      action: trashId == null
+          ? null
+          : SnackBarAction(
+              label: 'Undo',
+              onPressed: () async {
+                try {
+                  await api.restoreTrash(trashId);
+                  await onRestored?.call();
+                } catch (_) {}
+              },
+            ),
+    ),
+  );
+}
 
 class FloatingActionMenuOverlay extends StatelessWidget {
   final Animation<double> animation;
@@ -17,7 +50,10 @@ class FloatingActionMenuOverlay extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final curved = CurvedAnimation(parent: animation, curve: Curves.easeOutBack);
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: Curves.easeOutBack,
+    );
     return Material(
       type: MaterialType.transparency,
       child: Stack(
@@ -43,7 +79,10 @@ class FloatingActionMenuOverlay extends StatelessWidget {
                   opacity: animation,
                   child: Container(
                     margin: const EdgeInsets.only(bottom: 10),
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 5,
+                    ),
                     decoration: BoxDecoration(
                       color: const Color(0xCC111111),
                       borderRadius: BorderRadius.circular(999),
@@ -52,7 +91,10 @@ class FloatingActionMenuOverlay extends StatelessWidget {
                       title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white70, fontSize: 11),
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 11,
+                      ),
                     ),
                   ),
                 ),
@@ -70,9 +112,15 @@ class FloatingActionMenuOverlay extends StatelessWidget {
                       return Opacity(
                         opacity: itemAnim.value.clamp(0.0, 1.0),
                         child: Transform.translate(
-                          offset: Offset((1.0 - itemAnim.value) * 20.0, (1.0 - itemAnim.value) * 8.0),
+                          offset: Offset(
+                            (1.0 - itemAnim.value) * 20.0,
+                            (1.0 - itemAnim.value) * 8.0,
+                          ),
                           child: ImageFiltered(
-                            imageFilter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+                            imageFilter: ImageFilter.blur(
+                              sigmaX: blur,
+                              sigmaY: blur,
+                            ),
                             child: child,
                           ),
                         ),
@@ -99,13 +147,17 @@ class FloatingActionMenuOverlay extends StatelessWidget {
                               Icon(
                                 opt.icon,
                                 size: 16,
-                                color: opt.isDanger ? Colors.redAccent : Colors.white,
+                                color: opt.isDanger
+                                    ? Colors.redAccent
+                                    : Colors.white,
                               ),
                               const SizedBox(width: 8),
                               Text(
                                 opt.label,
                                 style: TextStyle(
-                                  color: opt.isDanger ? Colors.redAccent : Colors.white,
+                                  color: opt.isDanger
+                                      ? Colors.redAccent
+                                      : Colors.white,
                                   fontSize: 13,
                                   fontWeight: FontWeight.w500,
                                 ),
@@ -126,7 +178,9 @@ class FloatingActionMenuOverlay extends StatelessWidget {
                     decoration: const BoxDecoration(
                       shape: BoxShape.circle,
                       color: Color(0xD8111111),
-                      boxShadow: [BoxShadow(color: Colors.black45, blurRadius: 16)],
+                      boxShadow: [
+                        BoxShadow(color: Colors.black45, blurRadius: 16),
+                      ],
                     ),
                     child: Transform.rotate(
                       angle: curved.value * 0.785398,
@@ -164,7 +218,10 @@ Future<void> showServerConfigDialog({
           if (promptReason != null)
             Padding(
               padding: const EdgeInsets.only(bottom: 10),
-              child: Text(promptReason, style: const TextStyle(fontSize: 12, color: Colors.amber)),
+              child: Text(
+                promptReason,
+                style: const TextStyle(fontSize: 12, color: Colors.amber),
+              ),
             ),
           TextField(
             controller: ctrl,
@@ -177,14 +234,70 @@ Future<void> showServerConfigDialog({
           TextField(
             controller: tokenCtrl,
             obscureText: true,
-            decoration: const InputDecoration(
-              labelText: 'API Token (server_secret.json)',
-              hintText: 'Paste 32-byte server token',
+            readOnly: promptReason != null && tokenCtrl.text.isNotEmpty,
+            decoration: InputDecoration(
+              labelText: promptReason != null && tokenCtrl.text.isNotEmpty
+                  ? 'Saved Device API Token'
+                  : 'Device API Token (Pair via Admin QR)',
+              hintText: 'Paste token from 127.0.0.1:8000/admin',
+              helperText: promptReason != null && tokenCtrl.text.isNotEmpty
+                  ? 'Use Scan Pairing QR to refresh this saved token.'
+                  : null,
             ),
           ),
         ],
       ),
       actions: [
+        TextButton.icon(
+          onPressed: () async {
+            final navigator = Navigator.of(ctx);
+            final messenger = ScaffoldMessenger.of(context);
+            final scanned = await navigator.push<Map<String, String>>(
+              MaterialPageRoute(builder: (_) => const QrPairingScreen()),
+            );
+            if (scanned != null) {
+              await api.applyPairing(
+                url: scanned['url']!,
+                remoteUrl: scanned['remote_url'] ?? '',
+                syncPointerUrl: scanned['sync_pointer_url'] ?? '',
+                syncKey: scanned['sync_key'] ?? '',
+                token: scanned['token']!,
+                serverId: scanned['server_id'] ?? '',
+                role: scanned['role'] ?? 'admin',
+                device: scanned['device'] ?? 'Device',
+                certSha256:
+                    scanned['tls_fingerprint'] ?? scanned['cert_sha256'] ?? '',
+                profileId: int.tryParse(scanned['profile_id'] ?? ''),
+                profileName: scanned['profile_name'] ?? '',
+              );
+              try {
+                await api.getStorage();
+                try {
+                  await api.fetchAuthMe();
+                } catch (_) {}
+                navigator.pop(false);
+                await onSaved();
+                messenger.showSnackBar(
+                  SnackBar(
+                    content: Text('Paired as ${scanned['device']}'),
+                    behavior: SnackBarBehavior.floating,
+                  ),
+                );
+              } catch (e) {
+                ctrl.text = scanned['url']!;
+                tokenCtrl.text = scanned['token']!;
+                messenger.showSnackBar(
+                  SnackBar(
+                    content: Text('QR saved, verify failed: $e'),
+                    behavior: SnackBarBehavior.floating,
+                  ),
+                );
+              }
+            }
+          },
+          icon: const Icon(Icons.qr_code_scanner, size: 18),
+          label: const Text('Scan Pairing QR'),
+        ),
         TextButton.icon(
           onPressed: discoveringIp
               ? null
@@ -195,8 +308,15 @@ Future<void> showServerConfigDialog({
           icon: const Icon(Icons.wifi_find, size: 18),
           label: const Text('Auto-Discover'),
         ),
-        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save')),
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('Cancel'),
+        ),
+        if (promptReason == null || tokenCtrl.text.trim().isEmpty)
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Save'),
+          ),
       ],
     ),
   );
@@ -262,21 +382,42 @@ Future<void> showCreatePlaylistModal({
                           itemCount: folders.length,
                           itemBuilder: (_, idx) {
                             final f = folders[idx] as Map<String, dynamic>;
-                            final isSel = selectedFolder?['drive'] == f['drive'] &&
+                            final isSel =
+                                selectedFolder?['drive'] == f['drive'] &&
                                 selectedFolder?['folder'] == f['folder'];
                             return ListTile(
                               dense: true,
                               selected: isSel,
-                              leading: Icon(isSel ? Icons.folder_open : Icons.folder_outlined),
-                              title: Text(f['label'] as String? ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
-                              subtitle: Text('${f['drive']} • ${f['count']} track(s)'),
-                              trailing: isSel ? const Icon(Icons.check, color: Color(0xFF38BDF8)) : null,
+                              leading: Icon(
+                                isSel
+                                    ? Icons.folder_open
+                                    : Icons.folder_outlined,
+                              ),
+                              title: Text(
+                                f['label'] as String? ?? '',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                '${f['drive']} • ${f['count']} track(s)',
+                              ),
+                              trailing: isSel
+                                  ? const Icon(
+                                      Icons.check,
+                                      color: Color(0xFF38BDF8),
+                                    )
+                                  : null,
                               onTap: () {
                                 setDlgState(() {
                                   selectedFolder = f;
                                   if (nameCtrl.text.trim().isEmpty) {
-                                    final lbl = (f['label'] as String? ?? '').split('/').last;
-                                    if (lbl.isNotEmpty && lbl != '(Drive Root)') nameCtrl.text = lbl;
+                                    final lbl = (f['label'] as String? ?? '')
+                                        .split('/')
+                                        .last;
+                                    if (lbl.isNotEmpty &&
+                                        lbl != '(Drive Root)') {
+                                      nameCtrl.text = lbl;
+                                    }
                                   }
                                 });
                               },
@@ -296,8 +437,16 @@ Future<void> showCreatePlaylistModal({
                       return CheckboxListTile(
                         dense: true,
                         value: checked,
-                        title: Text(t['title'] as String? ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text(t['artist'] as String? ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        title: Text(
+                          t['title'] as String? ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          t['artist'] as String? ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                         onChanged: (v) {
                           setDlgState(() {
                             if (v == true) {
@@ -315,8 +464,14 @@ Future<void> showCreatePlaylistModal({
           ),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Create')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Create'),
+          ),
         ],
       ),
     ),

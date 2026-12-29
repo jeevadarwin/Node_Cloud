@@ -1,6 +1,16 @@
 {
   "host": "0.0.0.0",
+  "network_mode": "trusted_lan",
+  "tls_enabled": false,
   "port": 8000,
+  "max_concurrent_transcodes": 1,
+  "transcode_idle_timeout_sec": 90,
+  "tunnel": {
+    "provider": "none",
+    "binary_path": "",
+    "auto_start": false,
+    "rathole_config_path": ""
+  },
   "drives": {
     "Storage_Main": "./storage",
     "HDD_1": "E:/",

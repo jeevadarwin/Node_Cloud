@@ -3,13 +3,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from backend.core.auth import resolve_safe_path
+from backend.core.auth import get_request_profile_id, resolve_safe_path
 from backend.core.config import DRIVES
 from backend.core.database import _db_lock, get_db
 from backend.services.scanner import prune_missing_media_db, scan_all_music, scan_all_videos
+from backend.services.uploads import InsufficientStorageError
 from backend.services.ytdlp_worker import DownloadManager, cleanup_broken_downloads, get_downloader_status
 
 router = APIRouter()
@@ -25,6 +27,9 @@ class DownloadStartRequest(BaseModel):
 
 
 def _on_download_complete(job: Optional[dict] = None) -> None:
+    if job and job.get("playlist_id") is not None:
+        scan_all_videos()
+        return
     scan_all_music()
     scan_all_videos()
     if not job or job.get("mode") == "video_only":
@@ -97,8 +102,9 @@ async def downloader_status():
 
 
 @router.post("/api/downloader/start")
-async def downloader_start(payload: DownloadStartRequest):
+async def downloader_start(payload: DownloadStartRequest, request: Request):
     root, _ = resolve_safe_path(payload.drive, "")
+    pid = get_request_profile_id(request)
     try:
         job_id = download_manager.start_job(
             url=payload.url,
@@ -108,10 +114,65 @@ async def downloader_start(payload: DownloadStartRequest):
             download_subs=payload.download_subs,
             subfolder=payload.subfolder,
             ignore_archive=payload.ignore_archive,
+            profile_id=pid,
+        )
+    except InsufficientStorageError as exc:
+        return JSONResponse(
+            status_code=507,
+            content={
+                "error": "insufficient_storage",
+                "drive": exc.drive,
+                "required_bytes": exc.required_bytes,
+                "available_bytes": exc.available_bytes,
+            },
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     return {"job_id": job_id}
+
+
+@router.post("/api/downloader/retry/{job_id}")
+async def downloader_retry(job_id: str, request: Request):
+    orig = download_manager.get_job(job_id)
+    if not orig:
+        raise HTTPException(status_code=404, detail="Job not found")
+    drive = orig["drive"]
+    root, _ = resolve_safe_path(drive, "")
+    sub = ""
+    try:
+        out_p = Path(orig.get("output_folder") or "")
+        if out_p.exists() and out_p.resolve().is_relative_to(root):
+            rel_s = out_p.resolve().relative_to(root).as_posix()
+            default_dir = "Videos" if orig["mode"] == "video_only" else "Music"
+            if rel_s != default_dir and rel_s != ".":
+                sub = rel_s
+    except Exception:
+        sub = ""
+    pid = get_request_profile_id(request)
+    try:
+        new_id = download_manager.start_job(
+            url=orig["url"],
+            drive_name=drive,
+            drive_root=root,
+            mode=orig["mode"],
+            download_subs=bool(orig.get("download_subs", True)),
+            subfolder=sub,
+            ignore_archive=False,
+            profile_id=pid,
+        )
+    except InsufficientStorageError as exc:
+        return JSONResponse(
+            status_code=507,
+            content={
+                "error": "insufficient_storage",
+                "drive": exc.drive,
+                "required_bytes": exc.required_bytes,
+                "available_bytes": exc.available_bytes,
+            },
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    return {"job_id": new_id}
 
 
 @router.get("/api/downloader/jobs")

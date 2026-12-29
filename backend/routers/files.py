@@ -1,26 +1,190 @@
+import errno
 import mimetypes
 import os
 import shutil
+import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from backend.core.auth import resolve_safe_path
-from backend.core.config import AUDIO_MIME_TYPES, CHUNK_SIZE, VIDEO_THUMB_DIR
-from backend.core.database import _db_lock, get_db
+from backend.core.auth import (
+    get_request_profile,
+    resolve_safe_path,
+)
+import backend.core.config as cfg_mod
+from backend.core.config import AUDIO_MIME_TYPES, CACHE_SUBDIR_NAMES, CHUNK_SIZE, VIDEO_THUMB_DIR
+from backend.core.database import _db_lock, get_db, sql_path_prefix_clause
+from backend.services.audit import record_audit
 from backend.services.scanner import (
     classify_file,
     cleanup_track_ids,
+    find_lyric_file,
     index_audio_file,
     index_media_file,
     scan_all_videos,
 )
+from backend.services.search_index import (
+    remove_path_from_index,
+    rename_path_in_index,
+    upsert_document_index,
+    upsert_folder_index,
+)
+from backend.services.trash import move_to_trash
+from backend.services.uploads import (
+    HashMismatchError,
+    InsufficientStorageError,
+    UploadConflictError,
+    check_available_upload_space,
+    save_upload_atomically,
+)
 
 router = APIRouter()
+
+
+def _parse_conflict_options(request: Request, overwrite_form: bool, conflict_mode_form: str) -> tuple[bool, str]:
+    q_over = (request.query_params.get("overwrite") or "").strip().lower()
+    overwrite = overwrite_form or q_over in {"1", "true", "yes"}
+    q_mode = (request.query_params.get("conflict_mode") or conflict_mode_form or "fail").strip().lower()
+    if q_mode == "overwrite":
+        overwrite = True
+    return overwrite, q_mode
+
+
+def _unique_rename_path(dest: Path) -> Path:
+    stem = dest.stem
+    suffix = dest.suffix
+    idx = 1
+    while True:
+        cand = dest.parent / f"{stem} ({idx}){suffix}"
+        if not cand.exists():
+            return cand
+        idx += 1
+
+
+def _rewrite_rel_prefix(value: str, old_rel: str, new_rel: str) -> str:
+    if value == old_rel:
+        return new_rel
+    prefix = f"{old_rel}/"
+    if value.startswith(prefix):
+        return new_rel + value[len(old_rel):]
+    return value
+
+
+def _sync_moved_paths_in_db(
+    conn: sqlite3.Connection,
+    src_drive: str,
+    old_rel: str,
+    dst_drive: str,
+    new_rel: str,
+    dst_root: Path,
+    is_dir: bool,
+    is_rename: bool = False,
+) -> None:
+    new_name = Path(new_rel).name
+    new_stem = Path(new_rel).stem
+    old_stem = Path(old_rel).stem
+
+    if is_dir:
+        rel_clause, rel_params = sql_path_prefix_clause("rel_path", old_rel)
+        book_clause, book_params = sql_path_prefix_clause("file_path", old_rel)
+
+        # 1. media
+        m_rows = conn.execute(
+            f"SELECT id, rel_path FROM media WHERE drive = ? AND {rel_clause}",
+            (src_drive, *rel_params),
+        ).fetchall()
+        for r in m_rows:
+            updated_rel = _rewrite_rel_prefix(r["rel_path"], old_rel, new_rel)
+            conn.execute(
+                "UPDATE media SET drive = ?, rel_path = ? WHERE id = ?",
+                (dst_drive, updated_rel, r["id"]),
+            )
+
+        # 2. tracks (keep id intact so playlist_tracks and play_logs remain valid)
+        t_rows = conn.execute(
+            f"SELECT id, rel_path, lrc_path FROM tracks WHERE drive = ? AND {rel_clause}",
+            (src_drive, *rel_params),
+        ).fetchall()
+        for r in t_rows:
+            updated_rel = _rewrite_rel_prefix(r["rel_path"], old_rel, new_rel)
+            updated_lrc = _rewrite_rel_prefix(r["lrc_path"] or "", old_rel, new_rel) if (r["lrc_path"] or "") else ""
+            conn.execute(
+                "UPDATE tracks SET drive = ?, rel_path = ?, lrc_path = ? WHERE id = ?",
+                (dst_drive, updated_rel, updated_lrc, r["id"]),
+            )
+
+        # 3. videos
+        v_rows = conn.execute(
+            f"SELECT id, rel_path FROM videos WHERE drive = ? AND {rel_clause}",
+            (src_drive, *rel_params),
+        ).fetchall()
+        for r in v_rows:
+            updated_rel = _rewrite_rel_prefix(r["rel_path"], old_rel, new_rel)
+            updated_fp = str((dst_root / updated_rel).resolve())
+            parts = updated_rel.split("/")
+            folder_cat = parts[0] if len(parts) > 1 else "Root"
+            conn.execute(
+                "UPDATE videos SET drive = ?, rel_path = ?, file_path = ?, folder_category = ? WHERE id = ?",
+                (dst_drive, updated_rel, updated_fp, folder_cat, r["id"]),
+            )
+
+        # 4. books
+        b_rows = conn.execute(
+            f"SELECT id, file_path FROM books WHERE drive = ? AND {book_clause}",
+            (src_drive, *book_params),
+        ).fetchall()
+        for r in b_rows:
+            updated_bp = _rewrite_rel_prefix(r["file_path"], old_rel, new_rel)
+            conn.execute(
+                "UPDATE books SET drive = ?, file_path = ? WHERE id = ?",
+                (dst_drive, updated_bp, r["id"]),
+            )
+    else:
+        # 1. media
+        conn.execute(
+            "UPDATE media SET drive = ?, rel_path = ?, filename = ? WHERE drive = ? AND rel_path = ?",
+            (dst_drive, new_rel, new_name, src_drive, old_rel),
+        )
+
+        # 2. tracks
+        t_rows = conn.execute(
+            "SELECT id, title, lrc_path FROM tracks WHERE drive = ? AND rel_path = ?",
+            (src_drive, old_rel),
+        ).fetchall()
+        dest_file = (dst_root / new_rel).resolve()
+        lrc_cand = find_lyric_file(dest_file) if dest_file.exists() else None
+        for r in t_rows:
+            new_lrc = lrc_cand.relative_to(dst_root).as_posix() if lrc_cand else (r["lrc_path"] or "")
+            new_title = new_stem if (is_rename and (r["title"] == old_stem)) else r["title"]
+            conn.execute(
+                "UPDATE tracks SET drive = ?, rel_path = ?, filename = ?, title = ?, lrc_path = ? WHERE id = ?",
+                (dst_drive, new_rel, new_name, new_title, new_lrc, r["id"]),
+            )
+
+        # 3. videos
+        updated_fp = str(dest_file)
+        parts = new_rel.split("/")
+        folder_cat = parts[0] if len(parts) > 1 else "Root"
+        if is_rename:
+            conn.execute(
+                "UPDATE videos SET drive = ?, rel_path = ?, file_path = ?, folder_category = ?, title = ? WHERE drive = ? AND rel_path = ?",
+                (dst_drive, new_rel, updated_fp, folder_cat, new_stem, src_drive, old_rel),
+            )
+        else:
+            conn.execute(
+                "UPDATE videos SET drive = ?, rel_path = ?, file_path = ?, folder_category = ? WHERE drive = ? AND rel_path = ?",
+                (dst_drive, new_rel, updated_fp, folder_cat, src_drive, old_rel),
+            )
+
+        # 4. books
+        conn.execute(
+            "UPDATE books SET drive = ?, file_path = ? WHERE drive = ? AND file_path = ?",
+            (dst_drive, new_rel, src_drive, old_rel),
+        )
 
 
 class MkdirRequest(BaseModel):
@@ -44,8 +208,11 @@ class RenameRequest(BaseModel):
 
 @router.get("/api/files")
 async def list_files(
+    request: Request,
     drive: str = Query(...),
     path: str = Query(""),
+    page: Optional[int] = Query(None, ge=1),
+    limit: int = Query(100, ge=1, le=500),
 ):
     root, target = resolve_safe_path(drive, path)
     if not target.exists():
@@ -72,7 +239,7 @@ async def list_files(
         "dumpstack.log.tmp",
     }
     for entry in entries:
-        if entry.name.startswith(".") or entry.name.lower() in SYSTEM_HIDDEN_NAMES:
+        if entry.name.startswith(".") or entry.name.lower() in SYSTEM_HIDDEN_NAMES or entry.name.lower() in CACHE_SUBDIR_NAMES:
             continue
         entry_path = Path(entry.path)
         rel = entry_path.relative_to(root).as_posix()
@@ -100,11 +267,28 @@ async def list_files(
     folders.sort(key=lambda x: x["name"].lower())
     files.sort(key=lambda x: x["name"].lower())
     current_rel = "" if target == root else target.relative_to(root).as_posix()
-    return {"drive": drive, "path": current_rel, "items": folders + files}
+    all_items = folders + files
+    total_count = len(all_items)
+    if page is not None:
+        start = (page - 1) * limit
+        items = all_items[start : start + limit]
+        has_more = (start + len(items)) < total_count
+    else:
+        items = all_items
+        has_more = False
+    return {
+        "drive": drive,
+        "path": current_rel,
+        "items": items,
+        "total_count": total_count,
+        "has_more": has_more,
+        "page": page,
+        "limit": limit,
+    }
 
 
 @router.post("/api/mkdir")
-async def create_folder(payload: MkdirRequest):
+async def create_folder(payload: MkdirRequest, request: Request):
     folder_name = payload.name.strip()
     if (
         not folder_name
@@ -130,22 +314,51 @@ async def create_folder(payload: MkdirRequest):
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Failed to create folder: {exc}")
 
-    return {"status": "created", "relative_path": new_dir.relative_to(root).as_posix()}
+    rel_created = new_dir.relative_to(root).as_posix()
+    upsert_folder_index(payload.drive, rel_created)
+    return {"status": "created", "relative_path": rel_created}
 
 
 @router.post("/api/upload")
 async def upload_files(
+    request: Request,
     background_tasks: BackgroundTasks,
     drive: str = Form(...),
     path: str = Form(""),
+    overwrite: bool = Form(False),
+    conflict_mode: str = Form("fail"),
+    sha256: str = Form(""),
+    total_bytes: Optional[int] = Form(None),
+    x_file_sha256: Optional[str] = Header(None, alias="X-File-SHA256"),
     files: List[UploadFile] = File(...),
 ):
+    prof = get_request_profile(request)
     root, target_dir = resolve_safe_path(drive, path)
     if not target_dir.exists() or not target_dir.is_dir():
         raise HTTPException(status_code=404, detail="Target directory not found")
 
+    eff_overwrite, eff_conflict = _parse_conflict_options(request, overwrite, conflict_mode)
+    expected_sha = (x_file_sha256 or sha256 or "").strip().lower()
+    req_bytes = total_bytes if total_bytes is not None else int(request.headers.get("content-length") or 0)
+    try:
+        check_available_upload_space(drive, root, max(0, req_bytes))
+    except InsufficientStorageError as ise:
+        for rem in files:
+            await rem.close()
+        return JSONResponse(
+            status_code=507,
+            content={
+                "error": "insufficient_storage",
+                "drive": ise.drive,
+                "required_bytes": ise.required_bytes,
+                "available_bytes": ise.available_bytes,
+                "detail": str(ise),
+            },
+        )
+
     saved = []
-    for upload in files:
+    skipped = []
+    for idx, upload in enumerate(files):
         if not upload.filename:
             continue
         safe_name = Path(upload.filename).name
@@ -153,37 +366,94 @@ async def upload_files(
             await upload.close()
             continue
 
-        dest_path = (target_dir / safe_name).resolve()
-        if not dest_path.is_relative_to(target_dir):
-            await upload.close()
+        try:
+            res = await save_upload_atomically(
+                upload,
+                target_dir,
+                root,
+                drive,
+                safe_name=safe_name,
+                conflict_mode=eff_conflict,
+                overwrite=eff_overwrite,
+                compute_sha256=True,
+                expected_sha256=expected_sha if len(files) == 1 else "",
+            )
+            if res.get("skipped"):
+                skipped.append({"filename": safe_name, "existing": res.get("existing")})
+                continue
+        except HashMismatchError as hme:
+            for rem in files[idx + 1:]:
+                await rem.close()
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": "hash_mismatch",
+                    "expected": hme.expected,
+                    "actual": hme.actual,
+                    "detail": str(hme),
+                },
+            )
+        except UploadConflictError as ce:
+            for rem in files[idx + 1:]:
+                await rem.close()
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "file_exists",
+                    "path": ce.rel_path,
+                    "existing_size": ce.existing_size,
+                    "detail": f"File already exists: {ce.filename}",
+                },
+            )
+        except OSError as exc:
+            for rem in files[idx + 1:]:
+                await rem.close()
+            if exc.errno == errno.ENOSPC:
+                return JSONResponse(
+                    status_code=507,
+                    content={
+                        "error": "insufficient_storage",
+                        "drive": drive,
+                        "required_bytes": req_bytes,
+                        "available_bytes": 0,
+                        "detail": "Disk full during upload",
+                    },
+                )
+            raise HTTPException(status_code=500, detail=f"Upload failed: {exc}")
+        except PermissionError:
             raise HTTPException(status_code=403, detail="Invalid filename")
 
-        bytes_written = 0
-        try:
-            with open(dest_path, "wb") as out_file:
-                while True:
-                    chunk = await upload.read(CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    out_file.write(chunk)
-                    bytes_written += len(chunk)
-        finally:
-            await upload.close()
+        dest_path = res["path"]
+        bytes_written = res["size"]
 
         if classify_file(dest_path) in ("image", "video"):
-            index_media_file(drive, root, dest_path)
+            index_media_file(drive, root, dest_path, owner_profile_id=prof["id"])
             if classify_file(dest_path) == "video":
                 background_tasks.add_task(scan_all_videos)
         elif classify_file(dest_path) == "audio":
             index_audio_file(drive, root, dest_path)
+        else:
+            upsert_document_index(drive, root, dest_path)
 
-        saved.append({"name": safe_name, "size": bytes_written})
+        saved.append({
+            "name": dest_path.name,
+            "size": bytes_written,
+            "sha256": res.get("sha256", ""),
+            "verified": res.get("verified", False),
+        })
 
-    return {"status": "uploaded", "files": saved}
+    if saved:
+        record_audit(
+            "file_uploaded",
+            target=f"{drive}/{path}",
+            details=f"count={len(saved)} ({', '.join(s['name'] for s in saved[:3])})",
+            request=request,
+        )
+    return {"status": "uploaded", "files": saved, "skipped": skipped, "skipped_count": len(skipped)}
 
 
 @router.get("/api/download")
-async def download_file(drive: str = Query(...), path: str = Query(...)):
+async def download_file(request: Request, drive: str = Query(...), path: str = Query(...)):
     _, target = resolve_safe_path(drive, path)
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
@@ -192,7 +462,7 @@ async def download_file(drive: str = Query(...), path: str = Query(...)):
 
 
 @router.get("/api/stream")
-async def stream_file(drive: str = Query(...), path: str = Query(...)):
+async def stream_file(request: Request, drive: str = Query(...), path: str = Query(...)):
     _, target = resolve_safe_path(drive, path)
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
@@ -203,35 +473,53 @@ async def stream_file(drive: str = Query(...), path: str = Query(...)):
 
 
 @router.delete("/api/files")
-async def delete_item(drive: str = Query(...), path: str = Query(...)):
+async def delete_item(
+    request: Request,
+    drive: str = Query(...),
+    path: str = Query(...),
+    permanent: bool = Query(False),
+):
+    prof = get_request_profile(request)
     root, target = resolve_safe_path(drive, path)
     if target == root:
         raise HTTPException(status_code=403, detail="Cannot delete drive root")
     if not target.exists():
         raise HTTPException(status_code=404, detail="Item not found")
 
+    if not permanent:
+        is_dir = target.is_dir()
+        rel = target.relative_to(root).as_posix()
+        rec = move_to_trash(drive, target, root, profile_id=prof["id"])
+        remove_path_from_index(drive, rel, is_dir=is_dir)
+        record_audit("item_trashed", target=f"{drive}/{path}", details=f"trash_id={rec['id']}", request=request)
+        return {"status": "trashed", "path": path, "trash_id": rec["id"], "trash": rec}
+
     rel = target.relative_to(root).as_posix()
+    is_dir = target.is_dir()
     try:
         if target.is_dir():
             shutil.rmtree(target)
+            rel_clause, rel_params = sql_path_prefix_clause("rel_path", rel)
             with _db_lock:
                 conn = get_db()
                 try:
                     conn.execute(
-                        "DELETE FROM media WHERE drive = ? AND (rel_path = ? OR rel_path LIKE ?)",
-                        (drive, rel, f"{rel}/%"),
+                        f"DELETE FROM media WHERE drive = ? AND {rel_clause}",
+                        (drive, *rel_params),
                     )
                     track_rows = conn.execute(
-                        "SELECT id FROM tracks WHERE drive = ? AND (rel_path = ? OR rel_path LIKE ?)",
-                        (drive, rel, f"{rel}/%"),
+                        f"SELECT id FROM tracks WHERE drive = ? AND {rel_clause}",
+                        (drive, *rel_params),
                     ).fetchall()
                     cleanup_track_ids(conn, [r["id"] for r in track_rows])
                     vid_rows = conn.execute(
-                        "SELECT id FROM videos WHERE drive = ? AND (rel_path = ? OR rel_path LIKE ?)",
-                        (drive, rel, f"{rel}/%"),
+                        f"SELECT id FROM videos WHERE drive = ? AND {rel_clause}",
+                        (drive, *rel_params),
                     ).fetchall()
                     for vr in vid_rows:
                         conn.execute("DELETE FROM videos WHERE id = ?", (vr["id"],))
+                        vdir = VIDEO_THUMB_DIR if VIDEO_THUMB_DIR != cfg_mod.VIDEO_THUMB_DIR else cfg_mod.get_cache_thumbnails_dir()
+                        (vdir / f"{vr['id']}.jpg").unlink(missing_ok=True)
                         (VIDEO_THUMB_DIR / f"{vr['id']}.jpg").unlink(missing_ok=True)
                     conn.commit()
                 finally:
@@ -253,6 +541,8 @@ async def delete_item(drive: str = Query(...), path: str = Query(...)):
                     ).fetchall()
                     for vr in vid_rows:
                         conn.execute("DELETE FROM videos WHERE id = ?", (vr["id"],))
+                        vdir = VIDEO_THUMB_DIR if VIDEO_THUMB_DIR != cfg_mod.VIDEO_THUMB_DIR else cfg_mod.get_cache_thumbnails_dir()
+                        (vdir / f"{vr['id']}.jpg").unlink(missing_ok=True)
                         (VIDEO_THUMB_DIR / f"{vr['id']}.jpg").unlink(missing_ok=True)
                     conn.commit()
                 finally:
@@ -260,11 +550,12 @@ async def delete_item(drive: str = Query(...), path: str = Query(...)):
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Delete failed: {exc}")
 
+    remove_path_from_index(drive, rel, is_dir=is_dir)
     return {"status": "deleted", "path": path}
 
 
 @router.post("/api/move")
-async def move_item(payload: MoveRequest):
+async def move_item(payload: MoveRequest, request: Request):
     src_root, src = resolve_safe_path(payload.source_drive, payload.source_path)
     if src == src_root:
         raise HTTPException(status_code=403, detail="Cannot move drive root")
@@ -275,7 +566,8 @@ async def move_item(payload: MoveRequest):
     if not dest_dir.exists() or not dest_dir.is_dir():
         raise HTTPException(status_code=404, detail="Destination folder not found")
 
-    if src.is_dir() and (dest_dir == src or src in dest_dir.parents):
+    is_dir = src.is_dir()
+    if is_dir and (dest_dir == src or src in dest_dir.parents):
         raise HTTPException(status_code=400, detail="Cannot move a folder into itself")
 
     dest_target = (dest_dir / src.name).resolve()
@@ -292,22 +584,53 @@ async def move_item(payload: MoveRequest):
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Move failed: {exc}")
 
-    with _db_lock:
-        conn = get_db()
+    try:
+        with _db_lock:
+            conn = get_db()
+            try:
+                _sync_moved_paths_in_db(
+                    conn,
+                    src_drive=payload.source_drive,
+                    old_rel=old_rel,
+                    dst_drive=payload.dest_drive,
+                    new_rel=new_rel,
+                    dst_root=dest_root,
+                    is_dir=is_dir,
+                    is_rename=False,
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+    except Exception as exc:
         try:
-            conn.execute(
-                "UPDATE media SET drive = ?, rel_path = ? WHERE drive = ? AND rel_path = ?",
-                (payload.dest_drive, new_rel, payload.source_drive, old_rel),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+            shutil.move(str(dest_target), str(src))
+        except OSError:
+            pass
+        raise HTTPException(status_code=500, detail=f"Database sync failed during move: {exc}")
 
-    return {"status": "moved", "name": src.name}
+    if payload.source_drive == payload.dest_drive:
+        rename_path_in_index(payload.source_drive, old_rel, new_rel, is_dir=is_dir)
+    else:
+        remove_path_from_index(payload.source_drive, old_rel, is_dir=is_dir)
+        if is_dir:
+            upsert_folder_index(payload.dest_drive, new_rel)
+        else:
+            upsert_document_index(payload.dest_drive, dest_root, dest_target)
+
+    record_audit(
+        "file_moved",
+        target=f"{payload.dest_drive}/{new_rel}",
+        details=f"from {payload.source_drive}/{old_rel}",
+        request=request,
+    )
+    return {"status": "moved", "name": src.name, "relative_path": new_rel}
 
 
 @router.post("/api/rename")
-async def rename_item(payload: RenameRequest):
+async def rename_item(payload: RenameRequest, request: Request):
     """Rename a file or folder within the same directory."""
     new_name = payload.new_name.strip()
     if (
@@ -331,6 +654,7 @@ async def rename_item(payload: RenameRequest):
     if dest.exists():
         raise HTTPException(status_code=409, detail=f"'{new_name}' already exists")
 
+    is_dir = src.is_dir()
     old_rel = src.relative_to(root).as_posix()
     new_rel = dest.relative_to(root).as_posix()
 
@@ -339,31 +663,45 @@ async def rename_item(payload: RenameRequest):
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Rename failed: {exc}")
 
-    with _db_lock:
-        conn = get_db()
-        try:
-            if dest.is_dir():
-                rows = conn.execute(
-                    "SELECT id, rel_path FROM media WHERE drive = ? AND rel_path LIKE ?",
-                    (payload.drive, f"{old_rel}/%"),
-                ).fetchall()
-                for r in rows:
-                    updated_rel = new_rel + r["rel_path"][len(old_rel) :]
-                    conn.execute("UPDATE media SET rel_path = ? WHERE id = ?", (updated_rel, r["id"]))
-            else:
-                conn.execute(
-                    "UPDATE media SET rel_path = ?, filename = ? WHERE drive = ? AND rel_path = ?",
-                    (new_rel, new_name, payload.drive, old_rel),
+    try:
+        with _db_lock:
+            conn = get_db()
+            try:
+                _sync_moved_paths_in_db(
+                    conn,
+                    src_drive=payload.drive,
+                    old_rel=old_rel,
+                    dst_drive=payload.drive,
+                    new_rel=new_rel,
+                    dst_root=root,
+                    is_dir=is_dir,
+                    is_rename=True,
                 )
-            conn.commit()
-        finally:
-            conn.close()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+    except Exception as exc:
+        try:
+            dest.rename(src)
+        except OSError:
+            pass
+        raise HTTPException(status_code=500, detail=f"Database sync failed during rename: {exc}")
 
+    rename_path_in_index(payload.drive, old_rel, new_rel, is_dir=is_dir)
+    record_audit(
+        "file_renamed",
+        target=f"{payload.drive}/{new_rel}",
+        details=f"from {old_rel}",
+        request=request,
+    )
     return {"status": "renamed", "name": new_name, "relative_path": new_rel}
 
 
 @router.get("/api/properties")
-async def get_properties(drive: str = Query(...), path: str = Query(...)):
+async def get_properties(request: Request, drive: str = Query(...), path: str = Query(...)):
     """Return metadata/properties for a file or folder."""
     root, target = resolve_safe_path(drive, path)
     if not target.exists():

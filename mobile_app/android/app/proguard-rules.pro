@@ -1,0 +1,8 @@
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.firebase.components.** { *; }
+-keep class com.google.android.gms.** { *; }
+-keep class com.google.android.libraries.barhopper.** { *; }
+-keep class androidx.camera.** { *; }
+-keep class com.ryanheise.audioservice.** { *; }
+-keep class android.support.v4.media.** { *; }
+-keep class androidx.media.** { *; }

@@ -1,38 +1,79 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
+
 import 'package:audio_service/audio_service.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:workmanager/workmanager.dart';
+
 import 'core/app_theme.dart';
-import 'screens/apps_screen.dart';
+import 'screens/downloader_screen.dart';
 import 'screens/files_screen.dart';
 import 'screens/home_screen.dart';
 import 'screens/music_screen.dart';
 import 'screens/photos_screen.dart';
+import 'screens/search_screen.dart';
 import 'screens/settings_screen.dart';
+import 'screens/transfers_screen.dart';
 import 'screens/videos_screen.dart';
 import 'services/api_client.dart';
+import 'services/app_lock_service.dart';
 import 'services/audio_controller.dart';
 import 'services/notification_service.dart';
+import 'services/offline_music_service.dart';
+import 'services/transfer_queue.dart';
+import 'widgets/app_lock_gate.dart';
 import 'widgets/dialogs.dart';
 import 'widgets/mini_player.dart';
+import 'widgets/qr_scanner_screen.dart';
 
 NodeCloudAudioHandler? globalAudioHandler;
+
+// Legacy camera-backup jobs can survive an app upgrade. This dispatcher is a
+// no-op while startup cancels the old uniquely named job.
+@pragma('vm:entry-point')
+void _legacyBackupCleanupDispatcher() {
+  Workmanager().executeTask((task, inputData) async => true);
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
+  if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      for (final key in [
+        'cam_backup_enabled',
+        'cam_backup_drive',
+        'cam_backup_albums',
+        'cam_backup_interval_min',
+        'cam_backup_charging_only',
+        'cam_backup_last_at',
+      ]) {
+        await prefs.remove(key);
+      }
+      final appSupport = await getApplicationSupportDirectory();
+      final oldLedger = File(
+        '${appSupport.path}${Platform.pathSeparator}nodecloud_camera_ledger.json',
+      );
+      if (await oldLedger.exists()) await oldLedger.delete();
+      final workmanager = Workmanager();
+      await workmanager.initialize(_legacyBackupCleanupDispatcher);
+      await workmanager.cancelByUniqueName('nodecloud_camera_backup');
+    } catch (_) {}
+  }
   globalAudioHandler = await AudioService.init(
     builder: () => NodeCloudAudioHandler(),
     config: const AudioServiceConfig(
-      androidNotificationChannelId: 'com.localcloud.local_cloud_app.channel.audio',
+      androidNotificationChannelId:
+          'com.localcloud.local_cloud_app.channel.audio',
       androidNotificationChannelName: 'Music Playback',
       androidNotificationOngoing: true,
       androidStopForegroundOnPause: true,
@@ -51,11 +92,13 @@ class NodeCloudApp extends StatefulWidget {
 class _NodeCloudAppState extends State<NodeCloudApp> {
   bool _darkMode = true;
   String _bgStyle = 'obsidian'; // obsidian | black | slate | midnight
+  final AppLockService _appLock = AppLockService();
 
   @override
   void initState() {
     super.initState();
     _loadAppearance();
+    _appLock.load();
   }
 
   Future<void> _loadAppearance() async {
@@ -88,11 +131,15 @@ class _NodeCloudAppState extends State<NodeCloudApp> {
       themeMode: _darkMode ? ThemeMode.dark : ThemeMode.light,
       darkTheme: AppColors.buildDarkTheme(_bgStyle),
       theme: AppColors.buildLightTheme(),
-      home: CloudShell(
-        isDark: _darkMode,
-        bgStyle: _bgStyle,
-        onToggleTheme: _toggleTheme,
-        onChangeBg: _setBgStyle,
+      home: AppLockGate(
+        lockService: _appLock,
+        child: CloudShell(
+          isDark: _darkMode,
+          bgStyle: _bgStyle,
+          onToggleTheme: _toggleTheme,
+          onChangeBg: _setBgStyle,
+          appLock: _appLock,
+        ),
       ),
     );
   }
@@ -103,6 +150,7 @@ class CloudShell extends StatefulWidget {
   final String bgStyle;
   final VoidCallback onToggleTheme;
   final ValueChanged<String> onChangeBg;
+  final AppLockService? appLock;
 
   const CloudShell({
     super.key,
@@ -110,15 +158,19 @@ class CloudShell extends StatefulWidget {
     required this.bgStyle,
     required this.onToggleTheme,
     required this.onChangeBg,
+    this.appLock,
   });
 
   @override
   State<CloudShell> createState() => _CloudShellState();
 }
 
-class _CloudShellState extends State<CloudShell> {
+class _CloudShellState extends State<CloudShell> with WidgetsBindingObserver {
   final CloudApiClient _api = CloudApiClient();
   late final AudioController _audio;
+  late final OfflineMusicService _offlineMusic;
+  late final TransferQueueService _transfers;
+  StreamSubscription<String>? _skippedSub;
 
   int _tabIndex = 0; // 0: Home, 1: Photos, 2: Media, 3: Files, 4: Music, 5: Apps, 6: Settings
   bool _cardsExpanded = false;
@@ -128,13 +180,17 @@ class _CloudShellState extends State<CloudShell> {
   String? _currentDrive;
   bool _loading = true;
   bool _authError = false;
+  bool _signatureError = false;
   String? _error;
   bool _discoveringIp = false;
+  bool _authDialogVisible = false;
+  StreamSubscription<String>? _authSub;
 
   // Photos & Upload Queue
   int _photoTotal = 0;
   List<dynamic> _photoGroups = [];
   List<dynamic> _photoItems = [];
+  int? _initialPhotoId;
   bool _loadingMorePhotos = false;
   final ScrollController _photosScrollCtrl = ScrollController();
   bool _selectingPhotos = false;
@@ -153,23 +209,58 @@ class _CloudShellState extends State<CloudShell> {
   // Files
   String _currentPath = '';
   List<dynamic> _files = [];
+  int _filesPage = 1;
+  bool _hasMoreFiles = false;
+  bool _loadingMoreFiles = false;
   Map<String, String>? _clipboard;
   bool _selectingFiles = false;
   final Set<String> _selectedFilePaths = {};
   DateTime? _lastBackPress;
 
-  // Music
+  // Music, Dashboard & Health
   Map<String, dynamic> _musicHome = {};
   List<dynamic> _musicLibrary = [];
   List<dynamic> _playlists = [];
+  Map<String, dynamic> _dashboard = {};
+  Map<String, dynamic> _storageHealth = {};
+  List<dynamic> _activeDownloadJobs = [];
+  Timer? _downloadPollTimer;
 
   @override
   void initState() {
     super.initState();
-    _audio = AudioController(_api, audioHandler: globalAudioHandler);
+    WidgetsBinding.instance.addObserver(this);
+    _offlineMusic = OfflineMusicService(api: _api);
+    _audio = AudioController(
+      _api,
+      audioHandler: globalAudioHandler,
+      offlineMusic: _offlineMusic,
+    );
     _audio.addListener(_onAudioChanged);
+    _skippedSub = _audio.skippedNoticeStream.listen((msg) {
+      if (mounted) _showSnack(msg);
+    });
+    _transfers = TransferQueueService(
+      api: _api,
+      onTaskCompleted: (task) async {
+        if (task.kind == 'photo') {
+          await _loadPhotos();
+        } else {
+          if (task.isVideo) await _api.scanVideos();
+          await Future.wait([_loadFiles(), _loadPhotos()]);
+        }
+        unawaited(_refreshAll());
+      },
+      onConflictPrompt: (task) => _askConflictAction(
+        FileConflictException(
+          path: task.conflictPath ?? task.filename,
+          existingSize: task.conflictExistingSize,
+        ),
+      ),
+    );
     _photosScrollCtrl.addListener(() {
-      if (_photosScrollCtrl.position.pixels >= _photosScrollCtrl.position.maxScrollExtent - 350) {
+      if (_photosScrollCtrl.position.pixels >=
+          _photosScrollCtrl.position.maxScrollExtent - 350) {
         _loadMorePhotos();
       }
     });
@@ -193,7 +284,80 @@ class _CloudShellState extends State<CloudShell> {
       }
     }
     await _api.loadSavedUrl();
+    await _api.endpointManager.refreshRoute();
+    _authSub = _api.authRequiredStream.listen((reason) {
+      _transfers.pauseAllForAuth();
+      if (mounted && !_authDialogVisible) {
+        _authDialogVisible = true;
+        final String msg;
+        if (reason == 'expired_token' || reason == 'token_expired') {
+          msg =
+              'Device token expired. Scan the Admin QR to refresh this device.';
+        } else if (reason == 'revoked_device' || reason == 'device_revoked') {
+          msg = 'Device token was revoked. Scan the Admin QR to pair this device again.';
+        } else {
+          msg = 'The saved device token was rejected. Scan the Admin QR to refresh this device.';
+        }
+        Future.microtask(() async {
+          try {
+            // An upload can receive a stale auth failure while the stored
+            // device token is still valid (for example during a route switch).
+            // Recheck the saved credential once before interrupting the user.
+            if (_api.apiToken.isNotEmpty) {
+              _api.resetAuthSuspension();
+              try {
+                await _api.getStorage();
+                if (!mounted) return;
+                await _refreshAll();
+                if (!_api.isAuthSuspended && !_authError) {
+                  _showSnack('Connection restored; queued uploads resumed');
+                  return;
+                }
+              } catch (_) {
+                // Keep the persisted transfer queue paused until the device is
+                // paired again; do not discard or restart the upload files.
+              }
+            }
+            if (mounted) await _openServerDialog(promptReason: msg);
+          } finally {
+            _authDialogVisible = false;
+          }
+        });
+      }
+    });
+    await _offlineMusic.init();
+    unawaited(_audio.restorePersistedState());
+    unawaited(_api.enforceThumbnailCacheLimit());
     await _refreshAll();
+    unawaited(_transfers.init());
+    _downloadPollTimer = Timer.periodic(
+      const Duration(seconds: 4),
+      (_) => _loadActiveDownloads(),
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(_audio.persistState());
+    } else if (state == AppLifecycleState.resumed) {
+      unawaited(_api.endpointManager.refreshRoute());
+      _transfers.onAppResume();
+    }
+  }
+
+  Future<void> _loadActiveDownloads() async {
+    if (_authError || _drives.isEmpty) return;
+    try {
+      final jobs = await _api.getDownloadJobs();
+      final active = jobs
+          .where((j) => j['status'] == 'running' || j['status'] == 'queued')
+          .toList();
+      if (mounted && (active.isNotEmpty || _activeDownloadJobs.isNotEmpty)) {
+        setState(() => _activeDownloadJobs = active);
+      }
+    } catch (_) {}
   }
 
   Future<void> _refreshAll() async {
@@ -201,10 +365,14 @@ class _CloudShellState extends State<CloudShell> {
       _loading = true;
       _error = null;
       _authError = false;
+      _signatureError = false;
     });
     try {
       final drives = await _api.getStorage();
       _drives = drives;
+      try {
+        await _api.fetchAuthMe();
+      } catch (_) {}
       if (_currentDrive == null && drives.isNotEmpty) {
         final avail = drives.firstWhere(
           (d) => d['available'] == true,
@@ -212,12 +380,31 @@ class _CloudShellState extends State<CloudShell> {
         );
         _currentDrive = avail['drive'] as String?;
       }
+      if (!_api.isUploadOnly) {
+        try {
+          _dashboard = await _api.getDashboard();
+        } catch (_) {}
+        try {
+          _storageHealth = await _api.getStorageHealth();
+        } catch (_) {}
+        unawaited(_loadActiveDownloads());
+      } else {
+        _dashboard = {};
+        _storageHealth = {};
+      }
+      _transfers.resumePausedByAuth();
+    } on ServerIdentityMismatchException catch (e) {
+      _authError = true;
+      _error = e.toString();
+      if (mounted) {
+        Future.microtask(() => _showServerIdentityMismatchDialog(e));
+      }
     } on UnauthorizedException catch (e) {
       _authError = true;
       _error = e.message;
-      if (mounted) {
-        Future.microtask(() => _openServerDialog(promptReason: 'Enter your Server API Token to connect'));
-      }
+    } on RequestSignatureException catch (e) {
+      _signatureError = true;
+      _error = e.toString();
     } catch (e) {
       _error = e.toString();
     } finally {
@@ -237,7 +424,9 @@ class _CloudShellState extends State<CloudShell> {
       } on UnauthorizedException {
         if (mounted) {
           _showSnack('API token required or invalid');
-          unawaited(_openServerDialog(promptReason: 'Enter a valid Server API Token'));
+          unawaited(
+            _openServerDialog(promptReason: 'Enter a valid Server API Token'),
+          );
         }
       } catch (e) {
         if (mounted) _showSnack('Load error: $e');
@@ -259,10 +448,18 @@ class _CloudShellState extends State<CloudShell> {
   }
 
   Future<void> _loadMorePhotos() async {
-    if (_loadingMorePhotos || _currentDrive == null || _photoItems.length >= _photoTotal) return;
+    if (_loadingMorePhotos ||
+        _currentDrive == null ||
+        _photoItems.length >= _photoTotal) {
+      return;
+    }
     _loadingMorePhotos = true;
     try {
-      final data = await _api.getPhotos(_currentDrive!, limit: 60, offset: _photoItems.length);
+      final data = await _api.getPhotos(
+        _currentDrive!,
+        limit: 60,
+        offset: _photoItems.length,
+      );
       final moreItems = (data['items'] as List<dynamic>?) ?? [];
       final moreGroups = (data['groups'] as List<dynamic>?) ?? [];
       if (mounted && moreItems.isNotEmpty) {
@@ -270,9 +467,13 @@ class _CloudShellState extends State<CloudShell> {
           _photoItems.addAll(moreItems);
           for (final mg in moreGroups) {
             final gMap = mg as Map<String, dynamic>;
-            final existingIdx = _photoGroups.indexWhere((eg) => eg['date'] == gMap['date']);
+            final existingIdx = _photoGroups.indexWhere(
+              (eg) => eg['date'] == gMap['date'],
+            );
             if (existingIdx >= 0) {
-              (_photoGroups[existingIdx]['items'] as List<dynamic>).addAll(gMap['items'] as List<dynamic>);
+              (_photoGroups[existingIdx]['items'] as List<dynamic>).addAll(
+                gMap['items'] as List<dynamic>,
+              );
             } else {
               _photoGroups.add(gMap);
             }
@@ -286,9 +487,41 @@ class _CloudShellState extends State<CloudShell> {
 
   Future<void> _loadFiles() async {
     if (_currentDrive == null) return;
-    final items = await _api.getFiles(_currentDrive!, _currentPath);
+    final res = await _api.getFilesPage(
+      _currentDrive!,
+      _currentPath,
+      page: 1,
+      limit: 100,
+    );
     if (!mounted) return;
-    setState(() => _files = items);
+    setState(() {
+      _files = (res['items'] as List<dynamic>?) ?? [];
+      _filesPage = 1;
+      _hasMoreFiles = res['has_more'] == true;
+    });
+  }
+
+  Future<void> _loadMoreFiles() async {
+    if (_currentDrive == null || _loadingMoreFiles || !_hasMoreFiles) return;
+    setState(() => _loadingMoreFiles = true);
+    try {
+      final nextPage = _filesPage + 1;
+      final res = await _api.getFilesPage(
+        _currentDrive!,
+        _currentPath,
+        page: nextPage,
+        limit: 100,
+      );
+      if (!mounted) return;
+      final more = (res['items'] as List<dynamic>?) ?? [];
+      setState(() {
+        _files = [..._files, ...more];
+        _filesPage = nextPage;
+        _hasMoreFiles = res['has_more'] == true;
+      });
+    } finally {
+      if (mounted) setState(() => _loadingMoreFiles = false);
+    }
   }
 
   Future<void> _loadMusicHome(String range) async {
@@ -301,7 +534,11 @@ class _CloudShellState extends State<CloudShell> {
   Future<void> _loadMusicLibrary(String query) async {
     try {
       final data = await _api.getMusicLibrary(query);
-      if (mounted) setState(() => _musicLibrary = (data['tracks'] as List<dynamic>?) ?? []);
+      if (mounted) {
+        setState(
+          () => _musicLibrary = (data['tracks'] as List<dynamic>?) ?? [],
+        );
+      }
     } catch (_) {}
   }
 
@@ -314,7 +551,12 @@ class _CloudShellState extends State<CloudShell> {
     if (_currentDrive == null) return;
     final files = await FilePicker.pickFiles(type: FileType.media);
     if (files.isEmpty) return;
-    _runBackgroundPhotoUpload(files.map((f) => f.path).whereType<String>().toList());
+    final paths = files.map((f) => f.path).toList();
+    if (paths.every((p) => p != null && p.isNotEmpty)) {
+      _runBackgroundPhotoUpload(paths.cast<String>());
+    } else {
+      _runBackgroundFileUpload('Photos', files);
+    }
   }
 
   Future<void> _pickAndUploadFiles() async {
@@ -324,25 +566,39 @@ class _CloudShellState extends State<CloudShell> {
     _runBackgroundFileUpload(_currentPath, files);
   }
 
-  Future<void> _runBackgroundFileUpload(String destFolder, List<PlatformFile> files, {bool isVideo = false}) async {
+  Future<void> _runBackgroundFileUpload(
+    String destFolder,
+    List<PlatformFile> files, {
+    bool isVideo = false,
+  }) async {
     if (_currentDrive == null || files.isEmpty) return;
+    final nullablePaths = files.map((f) => f.path).toList();
+    if (nullablePaths.every((p) => p != null && p.isNotEmpty)) {
+      final paths = nullablePaths.cast<String>();
+      _transfers.enqueuePaths(
+        drive: _currentDrive!,
+        relDir: destFolder,
+        paths: paths,
+        kind: 'file',
+        isVideo: isVideo,
+        conflictMode: 'rename',
+      );
+      _showSnack('Queued ${paths.length} upload(s)');
+      return;
+    }
     int addedBytes = 0;
     for (final f in files) {
-      int sz = 0;
-      try {
-        if (f.path != null) sz = File(f.path!).lengthSync();
-      } catch (e) {
-        if (mounted) _showSnack('Upload error: $e');
-      }
-      addedBytes += sz;
+      final fileBytes = await f.length() ?? 0;
+      addedBytes += fileBytes;
       _uploadQueue.add({
         'kind': 'file',
         'drive': _currentDrive!,
         'folder': destFolder,
         'file': f,
         'name': f.name,
-        'bytes': sz,
+        'bytes': fileBytes,
         'isVideo': isVideo,
+        'conflictMode': 'rename',
       });
     }
     setState(() {
@@ -355,40 +611,14 @@ class _CloudShellState extends State<CloudShell> {
 
   Future<void> _runBackgroundPhotoUpload(List<String> paths) async {
     if (_currentDrive == null || paths.isEmpty) return;
-    final queuedPaths = _uploadQueue
-        .where((q) => q['kind'] == 'photo')
-        .map((q) => q['path'] as String?)
-        .whereType<String>()
-        .toSet();
-    int addedBytes = 0;
-    int addedCount = 0;
-    for (final p in paths) {
-      if (queuedPaths.contains(p)) continue;
-      queuedPaths.add(p);
-      int sz = 0;
-      try {
-        sz = File(p).lengthSync();
-      } catch (_) {}
-      addedBytes += sz;
-      addedCount++;
-      _uploadQueue.add({
-        'kind': 'photo',
-        'drive': _currentDrive!,
-        'path': p,
-        'name': p.split(Platform.pathSeparator).last,
-        'bytes': sz,
-      });
-    }
-    if (addedCount == 0) {
-      _showSnack('Already in upload queue');
-      return;
-    }
-    setState(() {
-      _syncing = true;
-      _syncTotal += addedCount;
-      _syncBytesTotal += addedBytes;
-    });
-    _processUploadQueue();
+    _transfers.enqueuePaths(
+      drive: _currentDrive!,
+      relDir: 'Photos',
+      paths: paths,
+      kind: 'photo',
+      conflictMode: 'rename',
+    );
+    _showSnack('Queued ${paths.length} photo/video upload(s)');
   }
 
   void _cancelUploadQueue() {
@@ -405,6 +635,93 @@ class _CloudShellState extends State<CloudShell> {
     _showSnack('Upload cancelled');
   }
 
+  Future<String?> _askConflictAction(FileConflictException e) async {
+    if (!mounted) return null;
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('File Already Exists'),
+        content: Text(
+          '"${e.path}" already exists (${AppFormatters.fmtBytes(e.existingSize)}).\nWhat would you like to do?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'skip'),
+            child: const Text('Skip'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'rename'),
+            child: const Text('Keep Both (Rename)'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'overwrite'),
+            child: const Text('Overwrite'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _runTaskUpload(
+    Map<String, dynamic> task,
+    int itemBytes,
+    int completedBytes, {
+    bool overwrite = false,
+    String conflictMode = 'fail',
+  }) async {
+    if (task['kind'] == 'photo') {
+      final out = await _api.uploadPhotoPaths(
+        task['drive'] as String,
+        [task['path'] as String],
+        overwrite: overwrite,
+        conflictMode: conflictMode,
+        onProgress: (sent, total) {
+          if (!mounted) return;
+          final scaled = total > 0 && itemBytes > 0
+              ? (sent * itemBytes / total).round()
+              : sent;
+          final done = completedBytes + scaled;
+          setState(
+            () => _syncBytesDone = _syncBytesTotal > 0
+                ? done.clamp(0, _syncBytesTotal)
+                : done,
+          );
+        },
+      );
+      await _loadPhotos();
+      task['_uploaded'] = (out['uploaded_count'] as int?) ?? 0;
+      task['_skipped'] = (out['skipped_count'] as int?) ?? 0;
+    } else {
+      await _api.uploadFiles(
+        task['drive'] as String,
+        task['folder'] as String,
+        [task['file'] as PlatformFile],
+        overwrite: overwrite,
+        conflictMode: conflictMode,
+        onProgress: (sent, total) {
+          if (!mounted) return;
+          final scaled = total > 0 && itemBytes > 0
+              ? (sent * itemBytes / total).round()
+              : sent;
+          final done = completedBytes + scaled;
+          setState(
+            () => _syncBytesDone = _syncBytesTotal > 0
+                ? done.clamp(0, _syncBytesTotal)
+                : done,
+          );
+        },
+      );
+      if (task['isVideo'] == true) await _api.scanVideos();
+      await Future.wait([_loadFiles(), _loadPhotos()]);
+      task['_uploaded'] = 1;
+      task['_skipped'] = 0;
+    }
+  }
+
   Future<void> _processUploadQueue() async {
     if (_queueRunning) return;
     _queueRunning = true;
@@ -419,35 +736,32 @@ class _CloudShellState extends State<CloudShell> {
         _syncLabel = task['name'] as String;
       });
       try {
-        if (task['kind'] == 'photo') {
-          final out = await _api.uploadPhotoPaths(
-            task['drive'] as String,
-            [task['path'] as String],
-            onProgress: (sent, total) {
-              if (!mounted) return;
-              final scaled = total > 0 && itemBytes > 0 ? (sent * itemBytes / total).round() : sent;
-              final done = completedBytes + scaled;
-              setState(() => _syncBytesDone = _syncBytesTotal > 0 ? done.clamp(0, _syncBytesTotal) : done);
-            },
-          );
-          uploaded += (out['uploaded_count'] as int?) ?? 0;
-          skipped += (out['skipped_count'] as int?) ?? 0;
-          await _loadPhotos();
+        await _runTaskUpload(
+          task,
+          itemBytes,
+          completedBytes,
+          conflictMode: (task['conflictMode'] as String?) ?? 'fail',
+        );
+        uploaded += (task['_uploaded'] as int?) ?? 0;
+        skipped += (task['_skipped'] as int?) ?? 0;
+      } on FileConflictException catch (ce) {
+        final action = await _askConflictAction(ce);
+        if (action == 'overwrite' || action == 'rename') {
+          try {
+            await _runTaskUpload(
+              task,
+              itemBytes,
+              completedBytes,
+              overwrite: action == 'overwrite',
+              conflictMode: action == 'rename' ? 'rename' : 'fail',
+            );
+            uploaded += (task['_uploaded'] as int?) ?? 0;
+            skipped += (task['_skipped'] as int?) ?? 0;
+          } catch (e2) {
+            if (mounted) _showSnack('Upload error: $e2');
+          }
         } else {
-          await _api.uploadFiles(
-            task['drive'] as String,
-            task['folder'] as String,
-            [task['file'] as PlatformFile],
-            onProgress: (sent, total) {
-              if (!mounted) return;
-              final scaled = total > 0 && itemBytes > 0 ? (sent * itemBytes / total).round() : sent;
-              final done = completedBytes + scaled;
-              setState(() => _syncBytesDone = _syncBytesTotal > 0 ? done.clamp(0, _syncBytesTotal) : done);
-            },
-          );
-          uploaded++;
-          if (task['isVideo'] == true) await _api.scanVideos();
-          await Future.wait([_loadFiles(), _loadPhotos()]);
+          skipped++;
         }
       } catch (e) {
         if (mounted) _showSnack('Upload error: $e');
@@ -465,6 +779,7 @@ class _CloudShellState extends State<CloudShell> {
         _syncBytesTotal = 0;
       });
       _showSnack('Queue done: $uploaded uploaded • $skipped skipped');
+      unawaited(_refreshAll());
     }
   }
 
@@ -481,7 +796,10 @@ class _CloudShellState extends State<CloudShell> {
     for (int i = 0; i < ids.length; i++) {
       final pid = ids[i];
       try {
-        final item = _photoItems.firstWhere((e) => e['id'] == pid, orElse: () => null);
+        final item = _photoItems.firstWhere(
+          (e) => e['id'] == pid,
+          orElse: () => null,
+        );
         final fname = (item?['filename'] as String?) ?? 'media_$pid.jpg';
         NotificationService.showDownloadProgress(
           id: 7701,
@@ -489,7 +807,10 @@ class _CloudShellState extends State<CloudShell> {
           body: fname,
           progress: ((i / ids.length) * 100).round(),
         );
-        final resp = await http.get(Uri.parse(_api.photoFullUrl(pid)));
+        final resp = await _api.httpClient.get(
+          Uri.parse(_api.photoFullUrl(pid)),
+          headers: _api.authHeaders,
+        );
         if (resp.statusCode == 200) {
           await File('${dlDir.path}/$fname').writeAsBytes(resp.bodyBytes);
           ok++;
@@ -523,14 +844,42 @@ class _CloudShellState extends State<CloudShell> {
       Directory('/storage/emulated/0/DCIM'),
       Directory('/storage/emulated/0/Pictures'),
       Directory('/storage/emulated/0/Movies'),
-      Directory('/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images'),
-      Directory('/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video'),
+      Directory(
+        '/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images',
+      ),
+      Directory(
+        '/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video',
+      ),
     ];
     const exts = {
-      '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.gif', '.bmp',
-      '.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.3gp',
+      '.jpg',
+      '.jpeg',
+      '.png',
+      '.webp',
+      '.heic',
+      '.heif',
+      '.gif',
+      '.bmp',
+      '.mp4',
+      '.mov',
+      '.mkv',
+      '.webm',
+      '.avi',
+      '.m4v',
+      '.3gp',
     };
-    const skipDirTokens = ['/.', '\\.', '/sent', '\\sent', 'thumbnails', '.trash', '.statuses', 'stickers', 'cache', 'temp'];
+    const skipDirTokens = [
+      '/.',
+      '\\.',
+      '/sent',
+      '\\sent',
+      'thumbnails',
+      '.trash',
+      '.statuses',
+      'stickers',
+      'cache',
+      'temp',
+    ];
     final seenPaths = <String>{};
     final seenNameSize = <String>{};
     final candidates = <Map<String, dynamic>>[];
@@ -605,7 +954,10 @@ class _CloudShellState extends State<CloudShell> {
 
   Future<void> _pickAndUploadPdfs() async {
     if (_currentDrive == null) return;
-    final files = await FilePicker.pickFiles(type: FileType.custom, allowedExtensions: ['pdf']);
+    final files = await FilePicker.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['pdf'],
+    );
     if (files.isEmpty) return;
     try {
       await _api.mkdir(_currentDrive!, '', 'PDFs');
@@ -620,7 +972,9 @@ class _CloudShellState extends State<CloudShell> {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(msg), behavior: SnackBarBehavior.floating));
+      ..showSnackBar(
+        SnackBar(content: Text(msg), behavior: SnackBarBehavior.floating),
+      );
   }
 
   Future<void> _autoDiscoverIp() async {
@@ -652,6 +1006,122 @@ class _CloudShellState extends State<CloudShell> {
     );
   }
 
+  Future<void> _scanPairingQr() async {
+    final scanned = await Navigator.of(context).push<Map<String, String>>(
+      MaterialPageRoute(builder: (_) => const QrPairingScreen()),
+    );
+    if (scanned == null || !mounted) return;
+    try {
+      await _api.applyPairing(
+        url: scanned['local_url'] ?? scanned['url']!,
+        remoteUrl: scanned['remote_url'] ?? '',
+        syncPointerUrl: scanned['sync_pointer_url'] ?? '',
+        syncKey: scanned['sync_key'] ?? '',
+        token: scanned['token']!,
+        serverId: scanned['server_id'] ?? '',
+        role: scanned['role'] ?? 'admin',
+        device: scanned['device'] ?? 'Device',
+        certSha256: scanned['tls_fingerprint'] ?? scanned['cert_sha256'] ?? '',
+        profileId: int.tryParse(scanned['profile_id'] ?? ''),
+        profileName: scanned['profile_name'] ?? '',
+      );
+      await _api.getStorage();
+      try {
+        await _api.fetchAuthMe();
+      } catch (_) {}
+      await _refreshAll();
+      _showSnack('Paired as ${scanned['device']}');
+    } catch (e) {
+      _showSnack('QR verify failed: $e');
+    }
+  }
+
+  Future<void> _showServerIdentityMismatchDialog(
+    ServerIdentityMismatchException e,
+  ) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.warning_amber_rounded, color: Colors.redAccent),
+            SizedBox(width: 8),
+            Expanded(child: Text('Server Identity Mismatch')),
+          ],
+        ),
+        content: Text(
+          'The server at ${_api.baseUrl} responded with "${e.serverName}" '
+          '(${e.actualServerId.substring(0, e.actualServerId.length > 8 ? 8 : e.actualServerId.length)}), '
+          'which does not match your paired server '
+          '(${e.expectedServerId.substring(0, e.expectedServerId.length > 8 ? 8 : e.expectedServerId.length)}).\n\n'
+          'Credentials were NOT sent to protect your token.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _scanPairingQr();
+            },
+            icon: const Icon(Icons.qr_code_scanner, size: 16),
+            label: const Text('Scan New QR'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _clearLocalCache() async {
+    await _api.clearLocalMediaCache();
+    _showSnack('Local media cache cleared');
+  }
+
+  Future<void> _unpairDevice() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Unpair Device?'),
+        content: const Text(
+          'This erases the stored API token, server identity, and cached media thumbnails on this phone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Unpair'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await _offlineMusic.clearCurrentProfile();
+    await _api.unpairAndClearCache();
+    if (!mounted) return;
+    setState(() {
+      _tabIndex = 0;
+      _drives = [];
+      _dashboard = {};
+      _storageHealth = {};
+      _photoItems = [];
+      _photoGroups = [];
+      _files = [];
+      _musicHome = {};
+      _musicLibrary = [];
+      _playlists = [];
+      _authError = true;
+      _error = 'Device unpaired';
+    });
+    _showSnack('Device unpaired and cache cleared');
+  }
+
   Future<void> _deleteSelectedPhotos() async {
     if (_selectedPhotoIds.isEmpty) return;
     final count = _selectedPhotoIds.length;
@@ -661,7 +1131,10 @@ class _CloudShellState extends State<CloudShell> {
         title: const Text('Delete Photos'),
         content: Text('Delete $count selected item(s) permanently?'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
             onPressed: () => Navigator.pop(ctx, true),
@@ -693,7 +1166,10 @@ class _CloudShellState extends State<CloudShell> {
         title: const Text('Delete Files'),
         content: Text('Delete $count selected item(s) permanently?'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
             onPressed: () => Navigator.pop(ctx, true),
@@ -716,10 +1192,119 @@ class _CloudShellState extends State<CloudShell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _skippedSub?.cancel();
+    _authSub?.cancel();
+    _downloadPollTimer?.cancel();
     _photosScrollCtrl.dispose();
     _audio.removeListener(_onAudioChanged);
     _audio.dispose();
     super.dispose();
+  }
+
+  void _openGlobalSearch() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => GlobalSearchScreen(
+          api: _api,
+          audio: _audio,
+          onJumpToFolder: (drive, folderPath) {
+            setState(() {
+              _currentDrive = drive;
+              _currentPath = folderPath;
+              _tabIndex = 3;
+            });
+            _loadFiles();
+          },
+        ),
+      ),
+    );
+  }
+
+  void _showQuickActionSheet() {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text(
+                'Quick Actions',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+            if (!_api.isReadOnly) ...[
+              ListTile(
+                leading: const Icon(
+                  Icons.upload_file_outlined,
+                  color: Color(0xFF06B6D4),
+                ),
+                title: const Text('Upload Files'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickAndUploadFiles();
+                },
+              ),
+              ListTile(
+                leading: const Icon(
+                  Icons.sync_outlined,
+                  color: Color(0xFFA855F7),
+                ),
+                title: const Text('Sync Photos / Videos'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickAndSyncPhotos();
+                },
+              ),
+            ],
+            if (!_api.isReadOnly && !_api.isUploadOnly)
+              ListTile(
+                leading: const Icon(
+                  Icons.download_for_offline_outlined,
+                  color: Color(0xFFEF4444),
+                ),
+                title: const Text('YouTube / YT Music Downloader'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => DownloaderScreen(api: _api),
+                    ),
+                  );
+                },
+              ),
+            ListTile(
+              leading: const Icon(
+                Icons.qr_code_scanner,
+                color: Color(0xFF4ADE80),
+              ),
+              title: const Text('Scan Pairing QR'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _scanPairingQr();
+              },
+            ),
+            if (!_api.isReadOnly)
+              ListTile(
+                leading: const Icon(
+                  Icons.swap_vert_rounded,
+                  color: Color(0xFF38BDF8),
+                ),
+                title: const Text('Transfers Queue'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => TransfersScreen(queue: _transfers),
+                    ),
+                  );
+                },
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
   Color get _mutedBg => AppColors.mutedBg(widget.isDark);
@@ -728,9 +1313,10 @@ class _CloudShellState extends State<CloudShell> {
   @override
   Widget build(BuildContext context) {
     final activeDrive = _drives.cast<Map<String, dynamic>?>().firstWhere(
-          (d) => d?['drive'] == _currentDrive,
-          orElse: () => _drives.isNotEmpty ? _drives.first as Map<String, dynamic> : null,
-        );
+      (d) => d?['drive'] == _currentDrive,
+      orElse: () =>
+          _drives.isNotEmpty ? _drives.first as Map<String, dynamic> : null,
+    );
 
     return PopScope(
       canPop: false,
@@ -755,14 +1341,13 @@ class _CloudShellState extends State<CloudShell> {
           return;
         }
         if (_tabIndex == 3 && _currentPath.isNotEmpty) {
-          final parts = _currentPath.split('/').where((p) => p.isNotEmpty).toList();
+          final parts = _currentPath
+              .split('/')
+              .where((p) => p.isNotEmpty)
+              .toList();
           if (parts.isNotEmpty) parts.removeLast();
           setState(() => _currentPath = parts.join('/'));
           _loadFiles();
-          return;
-        }
-        if (_tabIndex == 1 || _tabIndex == 2 || _tabIndex == 3 || _tabIndex == 4) {
-          setState(() => _tabIndex = 5);
           return;
         }
         if (_tabIndex != 0) {
@@ -770,119 +1355,198 @@ class _CloudShellState extends State<CloudShell> {
           return;
         }
         final now = DateTime.now();
-        if (_lastBackPress == null || now.difference(_lastBackPress!) > const Duration(seconds: 2)) {
+        if (_lastBackPress == null ||
+            now.difference(_lastBackPress!) > const Duration(seconds: 2)) {
           _lastBackPress = now;
           _showSnack('Press back again to exit');
         } else {
           SystemNavigator.pop();
         }
       },
-      child: Scaffold(
-        body: SafeArea(
-          bottom: false,
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1180),
-              child: Column(
-                children: [
-                  if (_error != null)
-                    Container(
-                      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.red.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(14),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final bodyContent = SafeArea(
+            bottom: false,
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 1180),
+                child: Column(
+                  children: [
+                    if (_error != null)
+                      Container(
+                        margin: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 6,
+                        ),
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.red.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                _signatureError
+                                    ? 'This browser needs its own Admin QR token; the current token requires a signature from another device.'
+                                    : _authError
+                                    ? 'API Token required for ${_api.baseUrl}'
+                                    : 'Offline or unreachable: ${_api.baseUrl}',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.redAccent,
+                                ),
+                              ),
+                            ),
+                            if (_authError || _signatureError)
+                              TextButton(
+                                onPressed: () => _openServerDialog(
+                                  promptReason: _signatureError
+                                      ? 'This token belongs to a signed device. Pair this browser with its own token from the PC Admin QR; keep the phone token on your phone.'
+                                      : 'Enter API token from Admin QR',
+                                ),
+                                child: Text(
+                                  _signatureError
+                                      ? 'Pair Browser'
+                                      : 'Enter Token',
+                                ),
+                              )
+                            else
+                              TextButton(
+                                onPressed: _discoveringIp
+                                    ? null
+                                    : _autoDiscoverIp,
+                                child: Text(
+                                  _discoveringIp ? 'Finding...' : 'Auto-Find',
+                                ),
+                              ),
+                            TextButton(
+                              onPressed: _refreshAll,
+                              child: const Text('Retry'),
+                            ),
+                          ],
+                        ),
                       ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              _authError
-                                  ? 'API Token required for ${_api.baseUrl}'
-                                  : 'Offline or unreachable: ${_api.baseUrl}',
-                              style: const TextStyle(fontSize: 12, color: Colors.redAccent),
-                            ),
-                          ),
-                          if (_authError)
-                            TextButton(
-                              onPressed: () => _openServerDialog(promptReason: 'Enter API token from server_secret.json'),
-                              child: const Text('Enter Token'),
-                            )
-                          else
-                            TextButton(
-                              onPressed: _discoveringIp ? null : _autoDiscoverIp,
-                              child: Text(_discoveringIp ? 'Finding...' : 'Auto-Find'),
-                            ),
-                          TextButton(onPressed: _refreshAll, child: const Text('Retry')),
-                        ],
+                    Expanded(
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 280),
+                        transitionBuilder: (child, anim) {
+                          return AnimatedBuilder(
+                            animation: anim,
+                            builder: (_, _) {
+                              final blur = (1.0 - anim.value) * 8.0;
+                              return ImageFiltered(
+                                imageFilter: ImageFilter.blur(
+                                  sigmaX: blur,
+                                  sigmaY: blur,
+                                ),
+                                child: FadeTransition(
+                                  opacity: anim,
+                                  child: child,
+                                ),
+                              );
+                            },
+                          );
+                        },
+                        child: _buildActiveScreen(activeDrive),
                       ),
                     ),
-                  Expanded(
-                    child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 280),
+                    AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 260),
                       transitionBuilder: (child, anim) {
                         return AnimatedBuilder(
                           animation: anim,
                           builder: (_, _) {
                             final blur = (1.0 - anim.value) * 8.0;
                             return ImageFiltered(
-                              imageFilter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-                              child: FadeTransition(opacity: anim, child: child),
+                              imageFilter: ImageFilter.blur(
+                                sigmaX: blur,
+                                sigmaY: blur,
+                              ),
+                              child: FadeTransition(
+                                opacity: anim,
+                                child: SlideTransition(
+                                  position:
+                                      Tween<Offset>(
+                                        begin: const Offset(0, 0.25),
+                                        end: Offset.zero,
+                                      ).animate(
+                                        CurvedAnimation(
+                                          parent: anim,
+                                          curve: Curves.easeOutCubic,
+                                        ),
+                                      ),
+                                  child: child,
+                                ),
+                              ),
                             );
                           },
                         );
                       },
-                      child: _buildActiveScreen(activeDrive),
-                    ),
-                  ),
-                  AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 260),
-                    transitionBuilder: (child, anim) {
-                      return AnimatedBuilder(
-                        animation: anim,
-                        builder: (_, _) {
-                          final blur = (1.0 - anim.value) * 8.0;
-                          return ImageFiltered(
-                            imageFilter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-                            child: FadeTransition(
-                              opacity: anim,
-                              child: SlideTransition(
-                                position: Tween<Offset>(
-                                  begin: const Offset(0, 0.25),
-                                  end: Offset.zero,
-                                ).animate(CurvedAnimation(parent: anim, curve: Curves.easeOutCubic)),
-                                child: child,
+                      child: _audio.currentTrack != null
+                          ? KeyedSubtree(
+                              key: const ValueKey('mini_player'),
+                              child: MiniPlayerBar(
+                                audio: _audio,
+                                api: _api,
+                                mutedBg: _mutedBg,
+                                mutedFg: _mutedFg,
+                                onTap: () {
+                                  showModalBottomSheet(
+                                    context: context,
+                                    isScrollControlled: true,
+                                    backgroundColor: const Color(0xFF09090B),
+                                    builder: (_) => NowPlayingSheet(
+                                      audio: _audio,
+                                      api: _api,
+                                    ),
+                                  );
+                                },
                               ),
-                            ),
-                          );
-                        },
-                      );
-                    },
-                    child: _audio.currentTrack != null
-                        ? KeyedSubtree(
-                            key: const ValueKey('mini_player'),
-                            child: MiniPlayerBar(
-                              audio: _audio,
-                              api: _api,
-                              mutedBg: _mutedBg,
-                              mutedFg: _mutedFg,
-                              onTap: () {
-                                showModalBottomSheet(
-                                  context: context,
-                                  isScrollControlled: true,
-                                  backgroundColor: const Color(0xFF09090B),
-                                  builder: (_) => NowPlayingSheet(audio: _audio, api: _api),
-                                );
-                              },
-                            ),
-                          )
-                        : const SizedBox.shrink(key: ValueKey('no_player')),
-                  ),
-                ],
+                            )
+                          : const SizedBox.shrink(key: ValueKey('no_player')),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
-        ),
+          );
+
+          return Scaffold(
+            body: bodyContent,
+            bottomNavigationBar: _api.isReadOnly || _tabIndex != 0
+                ? null
+                : SafeArea(
+                    top: false,
+                    child: SizedBox(
+                      height: 62,
+                      child: Center(
+                        child: Tooltip(
+                          message: 'Quick Actions',
+                          child: Material(
+                            color: AppColors.accent,
+                            shape: const CircleBorder(),
+                            elevation: 2,
+                            child: InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: _showQuickActionSheet,
+                              child: const SizedBox(
+                                width: 48,
+                                height: 48,
+                                child: Icon(
+                                  Icons.add_rounded,
+                                  color: Colors.black,
+                                  size: 28,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+          );
+        },
       ),
     );
   }
@@ -892,14 +1556,18 @@ class _CloudShellState extends State<CloudShell> {
       case 0:
         return HomeScreen(
           api: _api,
+          audio: _audio,
+          transferQueue: _transfers,
           drives: _drives,
           activeDrive: activeDrive,
+          dashboard: _dashboard,
+          storageHealth: _storageHealth,
+          activeDownloadJobs: _activeDownloadJobs,
           loading: _loading,
           authError: _authError,
+          error: _error,
           cardsExpanded: _cardsExpanded,
           carouselIndex: _carouselIndex,
-          photoTotal: _photoTotal,
-          musicTrackCount: _musicLibrary.length,
           syncing: _syncing,
           syncCurrent: _syncCurrent,
           syncTotal: _syncTotal,
@@ -910,8 +1578,30 @@ class _CloudShellState extends State<CloudShell> {
           mutedFg: _mutedFg,
           onRefresh: _refreshAll,
           onOpenServerDialog: () => _openServerDialog(),
-          onOpenApps: () => setState(() => _tabIndex = 5),
-          onOpenSettings: () => setState(() => _tabIndex = 6),
+          onOpenSearch: _openGlobalSearch,
+          onOpenSettings: () => setState(() {
+            _cardsExpanded = false;
+            _tabIndex = 6;
+          }),
+          onOpenGallery: () => _openApp(1, _loadPhotos),
+          onOpenPhoto: (photoId, drive) {
+            setState(() {
+              if (drive != null && drive.isNotEmpty) {
+                _currentDrive = drive;
+              }
+              _initialPhotoId = photoId;
+            });
+            _openApp(1, _loadPhotos);
+          },
+          onOpenMusic: () => _openApp(
+            4,
+            () => Future.wait([_loadMusicHome('7d'), _loadMusicLibrary('')]),
+          ),
+          onOpenVideos: () => _openApp(2, null),
+          onOpenFiles: () => _openApp(3, _loadFiles),
+          onSync: _pickAndSyncPhotos,
+          onUpload: _pickAndUploadFiles,
+          onScanPhone: _scanPhonePhotos,
           onExpandCards: () => setState(() => _cardsExpanded = true),
           onCarouselPageChanged: (i) => setState(() => _carouselIndex = i),
           onSelectDrive: (driveName) {
@@ -932,6 +1622,7 @@ class _CloudShellState extends State<CloudShell> {
       case 1:
         return PhotosScreen(
           api: _api,
+          activeDrive: _currentDrive,
           photoTotal: _photoTotal,
           photoGroups: _photoGroups,
           photoItems: _photoItems,
@@ -941,7 +1632,9 @@ class _CloudShellState extends State<CloudShell> {
           selectedPhotoIds: _selectedPhotoIds,
           mutedBg: _mutedBg,
           mutedFg: _mutedFg,
-          onBack: () => setState(() => _tabIndex = 5),
+          initialPhotoId: _initialPhotoId,
+          onInitialPhotoOpened: () => setState(() => _initialPhotoId = null),
+          onBack: () => setState(() => _tabIndex = 0),
           onRefresh: _loadPhotos,
           onSync: _pickAndSyncPhotos,
           onToggleSelect: (id) {
@@ -962,7 +1655,9 @@ class _CloudShellState extends State<CloudShell> {
                 _selectedPhotoIds.clear();
                 _selectingPhotos = false;
               } else {
-                _selectedPhotoIds.addAll(_photoItems.map((p) => p['id'] as int));
+                _selectedPhotoIds.addAll(
+                  _photoItems.map((p) => p['id'] as int),
+                );
               }
             });
           },
@@ -972,13 +1667,16 @@ class _CloudShellState extends State<CloudShell> {
           }),
           onDownloadSelected: _downloadSelectedPhotos,
           onDeleteSelected: _deleteSelectedPhotos,
-          onAfterSingleDelete: () => Future.wait([_loadPhotos(), _refreshAll()]),
+          onAfterSingleDelete: () =>
+              Future.wait([_loadPhotos(), _refreshAll()]),
         );
       case 2:
         return VideosScreen(
           api: _api,
           activeDrive: _currentDrive,
-          onAddVideos: (files) => _runBackgroundFileUpload('Media', files, isVideo: true),
+          onBack: () => setState(() => _tabIndex = 0),
+          onAddVideos: (files) =>
+              _runBackgroundFileUpload('Media', files, isVideo: true),
         );
       case 3:
         return FilesScreen(
@@ -992,6 +1690,7 @@ class _CloudShellState extends State<CloudShell> {
           selectedFilePaths: _selectedFilePaths,
           mutedBg: _mutedBg,
           mutedFg: _mutedFg,
+          onBack: () => setState(() => _tabIndex = 0),
           onRefresh: _loadFiles,
           onOpenFolder: (relPath) {
             setState(() => _currentPath = relPath);
@@ -1016,7 +1715,9 @@ class _CloudShellState extends State<CloudShell> {
                 _selectedFilePaths.clear();
                 _selectingFiles = false;
               } else {
-                _selectedFilePaths.addAll(_files.map((f) => f['relative_path'] as String));
+                _selectedFilePaths.addAll(
+                  _files.map((f) => f['relative_path'] as String),
+                );
               }
             });
           },
@@ -1029,7 +1730,12 @@ class _CloudShellState extends State<CloudShell> {
           onSetClipboard: (clip) => setState(() => _clipboard = clip),
           onPaste: () async {
             final clip = _clipboard!;
-            await _api.moveItem(clip['drive']!, clip['path']!, _currentDrive!, _currentPath);
+            await _api.moveItem(
+              clip['drive']!,
+              clip['path']!,
+              _currentDrive!,
+              _currentPath,
+            );
             setState(() => _clipboard = null);
             await _loadFiles();
           },
@@ -1037,18 +1743,22 @@ class _CloudShellState extends State<CloudShell> {
           onAddPdfs: _pickAndUploadPdfs,
           onUploadFiles: _pickAndUploadFiles,
           onAfterDeleteItem: () => Future.wait([_loadFiles(), _refreshAll()]),
+          hasMoreFiles: _hasMoreFiles,
+          loadingMoreFiles: _loadingMoreFiles,
+          onLoadMoreFiles: _loadMoreFiles,
         );
       case 4:
         return MusicScreen(
           api: _api,
           audio: _audio,
+          offlineMusic: _offlineMusic,
           musicHome: _musicHome,
           musicLibrary: _musicLibrary,
           playlists: _playlists,
           appLoading: _appLoading,
           mutedBg: _mutedBg,
           mutedFg: _mutedFg,
-          onBack: () => setState(() => _tabIndex = 5),
+          onBack: () => setState(() => _tabIndex = 0),
           onLoadMusicHome: _loadMusicHome,
           onLoadMusicLibrary: _loadMusicLibrary,
           onLoadPlaylists: _loadPlaylists,
@@ -1070,21 +1780,6 @@ class _CloudShellState extends State<CloudShell> {
           },
           onShowSnack: _showSnack,
         );
-      case 5:
-        return AppsScreen(
-          api: _api,
-          audio: _audio,
-          currentDrive: _currentDrive,
-          mutedBg: _mutedBg,
-          onBack: () => setState(() => _tabIndex = 0),
-          onOpenGallery: () => _openApp(1, _loadPhotos),
-          onOpenMedia: () => _openApp(2, null),
-          onOpenFiles: () => _openApp(3, _loadFiles),
-          onOpenMusic: () => _openApp(4, () => Future.wait([_loadMusicHome('7d'), _loadMusicLibrary('')])),
-          onSync: _pickAndSyncPhotos,
-          onUpload: _pickAndUploadFiles,
-          onScanPhone: _scanPhonePhotos,
-        );
       default:
         return SettingsScreen(
           isDark: widget.isDark,
@@ -1098,7 +1793,14 @@ class _CloudShellState extends State<CloudShell> {
           onToggleTheme: widget.onToggleTheme,
           onChangeBg: widget.onChangeBg,
           onOpenServerDialog: () => _openServerDialog(),
+          onScanQr: _scanPairingQr,
           onAutoDiscover: _autoDiscoverIp,
+          onClearCache: _clearLocalCache,
+          onUnpair: _unpairDevice,
+          appLock: widget.appLock,
+          offlineMusic: _offlineMusic,
+          audio: _audio,
+          transferQueue: _transfers,
         );
     }
   }

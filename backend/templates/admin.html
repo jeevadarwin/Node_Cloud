@@ -1,0 +1,829 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Node Cloud</title>
+<style>
+  :root {
+    --bg: #09090b;
+    --card: #141417;
+    --muted: #1c1c21;
+    --fg: #f4f4f5;
+    --fg-muted: #a1a1aa;
+    --border: rgba(255,255,255,0.09);
+    --accent: #38bdf8;
+    --green: #4ade80;
+    --amber: #fbbf24;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 20px; flex-wrap: wrap; gap: 12px;
+  }
+  .brand-row { display: flex; align-items: center; gap: 10px; }
+  .brand { font-weight: 800; font-size: 20px; letter-spacing: -0.02em; }
+  .pill {
+    font-size: 12px; padding: 4px 10px; border-radius: 999px; font-weight: 600;
+    background: rgba(74,222,128,0.12); color: var(--green); border: 1px solid rgba(74,222,128,0.35);
+  }
+  .badge {
+    font-size: 11px; padding: 3px 9px; border-radius: 999px; font-weight: 600;
+    display: inline-block;
+  }
+  .badge-active { background: rgba(74,222,128,0.14); color: var(--green); }
+  .badge-idle { background: rgba(56,189,248,0.14); color: var(--accent); }
+  .badge-warn { background: rgba(251,191,36,0.14); color: var(--amber); }
+  .badge-revoked { background: rgba(248,113,113,0.14); color: var(--red); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 18px; padding: 20px;
+  }
+  h2 { margin: 0; font-size: 16px; font-weight: 700; }
+  h3 { margin: 0 0 10px; font-size: 13px; font-weight: 700; color: var(--fg-muted); text-transform: uppercase; letter-spacing: .04em; }
+  .muted { color: var(--fg-muted); font-size: 13px; }
+  .row { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+  input, select {
+    background: var(--muted); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 12px; font-size: 13px; outline: none; width: 100%;
+  }
+  button {
+    border: none; border-radius: 10px; padding: 9px 14px; font-size: 13px; font-weight: 600;
+    cursor: pointer; background: var(--accent); color: #09090b; white-space: nowrap;
+  }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.sec { background: var(--muted); color: var(--fg); border: 1px solid var(--border); }
+  button.danger { background: rgba(248,113,113,0.15); color: var(--red); border: 1px solid rgba(248,113,113,0.35); }
+  .list-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--muted); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px;
+  }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+  .online { background: var(--green); }
+  .offline { background: var(--red); }
+  .switch {
+    position: relative; display: inline-block; width: 48px; height: 26px; flex: none;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; cursor: pointer; inset: 0; background: #27272a;
+    border-radius: 999px; transition: .2s; border: 1px solid var(--border);
+  }
+  .slider:before {
+    position: absolute; content: ""; height: 20px; width: 20px; left: 2px; bottom: 2px;
+    background: #fff; border-radius: 50%; transition: .2s;
+  }
+  .switch input:checked + .slider { background: var(--green); }
+  .switch input:checked + .slider:before { transform: translateX(22px); background: #09090b; }
+  .link-pill {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: var(--muted); border: 1px solid var(--border); border-radius: 12px;
+    padding: 8px 12px; margin-top: 10px;
+  }
+  .link-pill code { font-size: 12px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qr-box {
+    margin-top: 12px; padding: 16px; background: #fff; color: #09090b;
+    border-radius: 14px; display: none; text-align: center;
+  }
+  .qr-box svg { max-width: 210px; width: 100%; height: auto; }
+  details {
+    margin-top: 12px; background: rgba(255,255,255,0.02);
+    border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px;
+  }
+  details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--fg-muted); user-select: none; }
+  details[open] summary { margin-bottom: 12px; color: var(--fg); }
+  .tier-pill {
+    padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    cursor: pointer; border: 1px solid var(--border);
+  }
+  .tier-fastest { background: rgba(74,222,128,0.16); color: var(--green); border-color: rgba(74,222,128,0.35); }
+  .tier-standard { background: var(--card); color: var(--fg-muted); }
+  .audit-scroll { max-height: 240px; overflow-y: auto; }
+  #toast {
+    position: fixed; bottom: 20px; right: 20px; background: #18181b; color: #fff;
+    padding: 10px 16px; border-radius: 12px; border: 1px solid var(--border); display: none; z-index: 99;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand-row">
+      <div class="brand">Node Cloud</div>
+      <span class="pill" id="serverStatusPill">Running</span>
+    </div>
+    <button onclick="window.open('/', '_blank')">Open Web App</button>
+  </header>
+
+  <div class="grid">
+    <!-- Card 1: Online Access -->
+    <section class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+        <div>
+          <h2>Online Access</h2>
+          <div style="margin-top:6px;">
+            <span id="onlineStatusBadge" class="badge badge-idle">LAN Only</span>
+          </div>
+        </div>
+        <label class="switch" title="Toggle Online Access">
+          <input type="checkbox" id="onlineToggleInput" onchange="toggleOnlineAccess(this.checked)">
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div id="onlineUrlRow" class="link-pill" style="display:none;">
+        <code id="onlineUrlText"></code>
+        <button class="sec" style="padding:5px 10px; font-size:12px;" onclick="copyOnlineUrl()">Copy</button>
+      </div>
+      <div id="onlineErrorLine" class="muted" style="color:var(--red); font-size:12px; margin-top:8px; display:none;"></div>
+
+      <details id="autoSyncDrawer">
+        <summary>Auto-Sync When Away <span id="autoSyncBadge" class="badge badge-idle" style="margin-left:6px;">Off</span></summary>
+        <div id="autoSyncSetupRow" class="row" style="margin-bottom:6px;">
+          <input id="gistTokenInput" type="password" placeholder="GitHub Gist Token (gist scope)">
+          <button onclick="enableAutoSync()">Enable Auto-Sync</button>
+        </div>
+        <div id="autoSyncActiveRow" style="display:none; justify-content:space-between; align-items:center; gap:8px;">
+          <span class="muted" style="color:var(--green);">Auto-Sync Active</span>
+          <button class="sec" style="padding:6px 10px; font-size:12px;" onclick="disableAutoSync()">Turn Off</button>
+        </div>
+      </details>
+    </section>
+
+    <!-- Card 2: Connect a Device -->
+    <section class="card">
+      <h2 style="margin-bottom:12px;">Connect a Device</h2>
+      <div class="row">
+        <input id="devName" placeholder="Device name (e.g. My Phone)" value="My Phone">
+        <select id="devProfile" style="max-width:190px;" onchange="onProfileSelectChange()">
+          <option value="__new__">+ New Profile</option>
+        </select>
+      </div>
+      <div class="row" id="newProfileRow" style="display:none;">
+        <input id="newProfileName" placeholder="New profile name (optional)">
+      </div>
+      <div class="row" style="justify-content:space-between; margin-bottom:4px;">
+        <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--fg-muted); cursor:pointer;">
+          <input type="checkbox" id="devReadOnlyCheck" style="width:auto; flex:none;">
+          Read-only access
+        </label>
+        <button onclick="pairDevice()">Show QR Code</button>
+      </div>
+
+      <div id="qrBox" class="qr-box">
+        <div id="qrSvg"></div>
+        <div style="font-weight:700; margin-top:6px;" id="qrLabel"></div>
+        <div style="margin-top:8px;">
+          <button class="sec" style="font-size:12px; padding:6px 12px;" onclick="copyPairingToken()">Copy Pairing Token</button>
+        </div>
+        <div style="font-size:11px; color:var(--fg-muted); margin-top:6px;">Keep this token private—it pairs one device automatically.</div>
+      </div>
+
+      <div style="margin-top:16px;">
+        <h3>Connected Devices</h3>
+        <div id="devicesList"></div>
+      </div>
+
+      <details id="revokedDrawer" style="display:none;">
+        <summary id="revokedSummary">Revoked Devices (0)</summary>
+        <div id="revokedDevicesList"></div>
+        <div style="display:flex; justify-content:flex-end; margin-top:8px;">
+          <button class="danger" style="padding:6px 11px; font-size:12px;" onclick="clearRevokedHistory()">Clear Revoked History</button>
+        </div>
+      </details>
+    </section>
+  </div>
+
+  <!-- Card 3: Storage Drives -->
+  <section class="card" style="margin-top:16px;">
+    <h2 style="margin-bottom:12px;">Storage Drives</h2>
+    <div id="drivesList"></div>
+    <div class="row" style="margin-top:10px; margin-bottom:0;">
+      <input id="drvName" placeholder="Drive name" style="max-width:140px;">
+      <input id="drvPath" placeholder="Folder or drive path">
+      <button class="sec" onclick="browseFolder()">Browse</button>
+      <button onclick="addDrive()">Add</button>
+    </div>
+  </section>
+
+  <!-- Collapsed Advanced Settings Drawer -->
+  <details id="advancedSettingsDrawer" style="margin-top:16px;">
+    <summary>Advanced Settings</summary>
+    <div class="grid" style="margin-top:8px;">
+      <div class="card" style="padding:16px;">
+        <h3>Network &amp; HTTPS</h3>
+        <div class="row">
+          <select id="netModeSelect">
+            <option value="trusted_lan">LAN &amp; Hotspot (0.0.0.0)</option>
+            <option value="localhost_only">Localhost Only (127.0.0.1)</option>
+          </select>
+          <button class="sec" onclick="saveNetworkMode()">Apply</button>
+        </div>
+        <div class="row">
+          <select id="tlsModeSelect">
+            <option value="false">Local HTTP</option>
+            <option value="true">Local HTTPS (Self-Signed)</option>
+          </select>
+          <button class="sec" onclick="saveTlsMode()">Apply</button>
+          <button class="sec" onclick="regenTlsCert()">Regenerate Cert</button>
+        </div>
+        <div class="muted" id="tlsCertHint" style="font-size:11px; word-break:break-all; margin-bottom:10px;"></div>
+        <div class="muted" style="font-size:12px;">Server ID: <code id="secServerId">—</code></div>
+        <div style="margin-top:12px;">
+          <button class="danger" style="font-size:12px; padding:7px 11px;" onclick="rotateAll()">Rotate All Device Tokens</button>
+        </div>
+      </div>
+
+      <div class="card" style="padding:16px;">
+        <h3>Custom Tunnel / Permanent Domain</h3>
+        <div class="row">
+          <select id="tunnelProviderSelect" onchange="onTunnelProviderChange()">
+            <option value="none">None / LAN Only</option>
+            <option value="cloudflared">Cloudflare Tunnel</option>
+            <option value="rathole">Rathole TCP Tunnel</option>
+            <option value="custom">Custom Reverse Proxy</option>
+          </select>
+          <button class="sec" onclick="startAdvTunnel()">Start</button>
+          <button class="sec" onclick="stopAdvTunnel()">Stop</button>
+        </div>
+        <div id="advTunnelBinRow" class="row"><input id="tunnelBinaryInput" placeholder="Binary path override"></div>
+        <div id="advTunnelCfRow" class="row"><input id="tunnelCfTokenInput" type="password" placeholder="Cloudflare named tunnel token"></div>
+        <div id="advTunnelRhRow" class="row"><input id="tunnelRatholeCfgInput" placeholder="Rathole config path"></div>
+        <div class="row"><input id="remoteUrlInput" placeholder="Custom Remote HTTPS URL"></div>
+        <div class="row" style="justify-content:space-between; flex-wrap:wrap; margin-bottom:0;">
+          <label style="display:flex; align-items:center; gap:6px; font-size:12px; cursor:pointer;">
+            <input type="checkbox" id="mtlsCheck" style="width:auto; flex:none;"> Require mTLS
+          </label>
+          <label style="display:flex; align-items:center; gap:6px; font-size:12px; cursor:pointer;">
+            <input type="checkbox" id="tunnelAutoStartCheck" style="width:auto; flex:none;"> Auto-start
+          </label>
+          <button class="sec" onclick="saveAdvancedTunnel()">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="padding:16px; margin-top:14px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+        <h3 style="margin:0;">Profiles &amp; Audit</h3>
+        <div class="row" style="margin:0;">
+          <input id="profCreateName" placeholder="Profile name" style="width:160px;">
+          <button class="sec" onclick="createProfile()">Add Profile</button>
+          <button class="sec" onclick="loadAudit()">Refresh Log</button>
+        </div>
+      </div>
+      <div id="profilesList" style="margin-bottom:12px;"></div>
+      <div id="auditList" class="audit-scroll"></div>
+    </div>
+  </details>
+</div>
+<div id="toast"></div>
+
+<script>
+let drivesState = {};
+let driveTiersState = {};
+let profilesState = [];
+let detectedIps = ['127.0.0.1'];
+let lastGeneratedToken = '';
+let statusPollTimer = null;
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  setTimeout(() => { el.style.display = 'none'; }, 3000);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+async function loadOverview() {
+  const res = await fetch('/api/admin/overview');
+  const data = await res.json();
+  detectedIps = (data.ips && data.ips.length) ? data.ips : ['127.0.0.1'];
+
+  document.getElementById('netModeSelect').value = data.network_mode || 'trusted_lan';
+  document.getElementById('tlsModeSelect').value = data.tls_enabled ? 'true' : 'false';
+  document.getElementById('secServerId').textContent = data.server_id || '—';
+  document.getElementById('remoteUrlInput').value = data.remote_url || '';
+  document.getElementById('mtlsCheck').checked = Boolean(data.mtls_enabled);
+  const ci = data.cert_info;
+  document.getElementById('tlsCertHint').textContent = ci
+    ? `SHA-256: ${ci.cert_sha256}`
+    : 'No TLS cert generated.';
+
+  if (data.tunnel) renderOnlineStatus(data.tunnel);
+  if (data.url_sync) renderAutoSync(data.url_sync);
+
+  // Drives
+  drivesState = {};
+  driveTiersState = {};
+  const dList = document.getElementById('drivesList');
+  dList.innerHTML = '';
+  for (const d of (data.drives || [])) {
+    drivesState[d.drive] = d.path;
+    const tier = d.speed_tier === 'fastest' ? 'fastest' : 'lower';
+    driveTiersState[d.drive] = tier;
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    const safeKey = String(d.drive).replace(/'/g, "\\'");
+    const nextTier = tier === 'fastest' ? 'lower' : 'fastest';
+    const tierBtnCls = tier === 'fastest' ? 'tier-pill tier-fastest' : 'tier-pill tier-standard';
+    const tierBtnLbl = tier === 'fastest' ? 'Fastest' : 'Standard';
+    const spaceStr = d.available ? `${d.free_gb} GB free` : 'Offline';
+    row.innerHTML = `
+      <div style="min-width:0; flex:1;">
+        <div><span class="status-dot ${d.available ? 'online' : 'offline'}"></span><strong>${esc(d.drive)}</strong> <span class="muted">• ${esc(spaceStr)}</span></div>
+        <div class="muted" style="font-family:monospace; font-size:12px; overflow:hidden; text-overflow:ellipsis;">${esc(d.path)}</div>
+      </div>
+      <div class="row" style="margin:0;">
+        <button class="${tierBtnCls}" onclick="setDriveTier('${safeKey}', '${nextTier}')">${tierBtnLbl}</button>
+        <button class="danger" style="padding:6px 11px; font-size:12px;" onclick="removeDrive('${safeKey}')">Remove</button>
+      </div>
+    `;
+    dList.appendChild(row);
+  }
+
+  // Profiles
+  profilesState = data.profiles || [];
+  const pSel = document.getElementById('devProfile');
+  const prevSel = pSel.value || (profilesState[0] ? String(profilesState[0].id) : '__new__');
+  pSel.innerHTML = '';
+  for (const p of profilesState) {
+    const opt = document.createElement('option');
+    opt.value = String(p.id);
+    opt.textContent = p.name;
+    pSel.appendChild(opt);
+  }
+  const newOpt = document.createElement('option');
+  newOpt.value = '__new__';
+  newOpt.textContent = '+ New Profile';
+  pSel.appendChild(newOpt);
+  pSel.value = [...pSel.options].some(o => o.value === prevSel) ? prevSel : (profilesState[0] ? String(profilesState[0].id) : '__new__');
+  onProfileSelectChange();
+
+  const pList = document.getElementById('profilesList');
+  pList.innerHTML = '';
+  for (const p of profilesState) {
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    row.innerHTML = `
+      <div><strong>${esc(p.name)}</strong> <span class="muted">(${p.device_count || 0} devices)</span></div>
+      <div class="row" style="margin:0;">
+        <button class="sec" style="padding:5px 10px; font-size:12px;" onclick="renameProfile(${p.id}, '${String(p.name).replace(/'/g, "\\'")}')">Rename</button>
+        ${p.is_owner ? '' : `<button class="danger" style="padding:5px 10px; font-size:12px;" onclick="deleteProfile(${p.id})">Delete</button>`}
+      </div>
+    `;
+    pList.appendChild(row);
+  }
+
+  // Connected Devices (Active) vs Revoked Devices
+  const allDevs = data.devices || [];
+  const activeDevs = allDevs.filter(d => !d.revoked && d.status !== 'Revoked');
+  const revokedDevs = allDevs.filter(d => d.revoked || d.status === 'Revoked');
+
+  const devList = document.getElementById('devicesList');
+  devList.innerHTML = '';
+  if (!activeDevs.length) {
+    devList.innerHTML = '<div class="muted">No active devices yet.</div>';
+  }
+  for (const dev of activeDevs) {
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    const profOptions = profilesState.map(p =>
+      `<option value="${p.id}" ${Number(dev.profile_id || 1) === Number(p.id) ? 'selected' : ''}>${esc(p.name)}</option>`
+    ).join('');
+    row.innerHTML = `
+      <div style="min-width:0; flex:1;">
+        <strong>${esc(dev.device_name)}</strong>
+        ${dev.role === 'read_only' ? '<span class="badge badge-idle" style="margin-left:6px;">Read-Only</span>' : ''}
+      </div>
+      <div class="row" style="margin:0;">
+        <select style="width:125px; padding:6px 8px; font-size:12px;" onchange="assignDeviceProfile(${dev.id}, this.value)">${profOptions}</select>
+        <button class="danger" style="padding:6px 11px; font-size:12px;" onclick="revokeDevice(${dev.id})">Remove</button>
+      </div>
+    `;
+    devList.appendChild(row);
+  }
+
+  const revDrawer = document.getElementById('revokedDrawer');
+  const revList = document.getElementById('revokedDevicesList');
+  document.getElementById('revokedSummary').textContent = `Revoked Devices (${revokedDevs.length})`;
+  revDrawer.style.display = revokedDevs.length ? 'block' : 'none';
+  revList.innerHTML = '';
+  for (const dev of revokedDevs) {
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    row.innerHTML = `<div>${esc(dev.device_name)}</div><span class="badge badge-revoked">Revoked</span>`;
+    revList.appendChild(row);
+  }
+
+  renderAudit(data.audit_logs || []);
+}
+
+function renderOnlineStatus(st) {
+  const toggle = document.getElementById('onlineToggleInput');
+  const badge = document.getElementById('onlineStatusBadge');
+  const urlRow = document.getElementById('onlineUrlRow');
+  const urlText = document.getElementById('onlineUrlText');
+  const errLine = document.getElementById('onlineErrorLine');
+
+  const status = st.status || (st.running ? 'online' : 'stopped');
+  toggle.checked = Boolean(st.running || st.installing || (st.provider === 'custom' && st.active_remote_url));
+
+  if (status === 'installing') {
+    badge.className = 'badge badge-warn';
+    badge.textContent = 'Installing...';
+  } else if (status === 'starting') {
+    badge.className = 'badge badge-warn';
+    badge.textContent = 'Starting...';
+  } else if (status === 'online') {
+    badge.className = 'badge badge-active';
+    badge.textContent = 'Online';
+  } else if (status === 'error') {
+    badge.className = 'badge badge-revoked';
+    badge.textContent = 'Error';
+  } else {
+    badge.className = 'badge badge-idle';
+    badge.textContent = 'LAN Only';
+  }
+
+  if (st.active_remote_url) {
+    urlRow.style.display = 'flex';
+    urlText.textContent = st.active_remote_url;
+    document.getElementById('remoteUrlInput').value = st.active_remote_url;
+  } else {
+    urlRow.style.display = 'none';
+    urlText.textContent = '';
+  }
+
+  if (st.last_error && !st.installing) {
+    errLine.style.display = 'block';
+    errLine.textContent = st.last_error;
+  } else {
+    errLine.style.display = 'none';
+  }
+
+  // Sync Advanced tunnel fields
+  document.getElementById('tunnelProviderSelect').value = st.provider || 'none';
+  document.getElementById('tunnelBinaryInput').value = st.binary_path || '';
+  document.getElementById('tunnelRatholeCfgInput').value = st.rathole_config_path || '';
+  document.getElementById('tunnelAutoStartCheck').checked = Boolean(st.auto_start);
+  onTunnelProviderChange();
+
+  if (status === 'installing' || status === 'starting') {
+    if (!statusPollTimer) {
+      statusPollTimer = setTimeout(pollOnlineStatus, 1800);
+    }
+  }
+}
+
+async function pollOnlineStatus() {
+  statusPollTimer = null;
+  const res = await fetch('/api/admin/tunnel/status');
+  if (res.ok) {
+    renderOnlineStatus(await res.json());
+  }
+}
+
+async function toggleOnlineAccess(enabled) {
+  const res = await fetch('/api/admin/online/toggle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    document.getElementById('onlineToggleInput').checked = !enabled;
+    return showToast(err.detail || 'Could not update Online Access');
+  }
+  const st = await res.json();
+  renderOnlineStatus(st);
+  showToast(enabled ? 'Online Access enabled' : 'Switched to LAN Only');
+}
+
+function copyOnlineUrl() {
+  const txt = document.getElementById('onlineUrlText').textContent.trim();
+  if (!txt) return;
+  navigator.clipboard.writeText(txt).then(() => showToast('Copied Online URL'));
+}
+
+function renderAutoSync(sync) {
+  const badge = document.getElementById('autoSyncBadge');
+  const setupRow = document.getElementById('autoSyncSetupRow');
+  const activeRow = document.getElementById('autoSyncActiveRow');
+  if (sync.enabled) {
+    badge.className = 'badge badge-active';
+    badge.textContent = 'Active';
+    setupRow.style.display = 'none';
+    activeRow.style.display = 'flex';
+  } else {
+    badge.className = 'badge badge-idle';
+    badge.textContent = 'Off';
+    setupRow.style.display = 'flex';
+    activeRow.style.display = 'none';
+  }
+}
+
+async function enableAutoSync() {
+  const github_token = document.getElementById('gistTokenInput').value.trim();
+  if (!github_token) return showToast('Paste a GitHub Gist token');
+  const res = await fetch('/api/admin/online/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ github_token }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    return showToast(err.detail || 'Auto-Sync setup failed');
+  }
+  document.getElementById('gistTokenInput').value = '';
+  renderAutoSync(await res.json());
+  showToast('Auto-Sync enabled');
+}
+
+async function disableAutoSync() {
+  const res = await fetch('/api/admin/online/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clear: true }),
+  });
+  if (res.ok) {
+    renderAutoSync(await res.json());
+    showToast('Auto-Sync turned off');
+  }
+}
+
+function onProfileSelectChange() {
+  const isNew = document.getElementById('devProfile').value === '__new__';
+  document.getElementById('newProfileRow').style.display = isNew ? 'flex' : 'none';
+}
+
+async function pairDevice() {
+  const device_name = document.getElementById('devName').value.trim() || 'My Phone';
+  const host_ip = detectedIps[0] || '127.0.0.1';
+  const role = document.getElementById('devReadOnlyCheck').checked ? 'read_only' : 'admin';
+  const profVal = document.getElementById('devProfile').value;
+  const bodyObj = { device_name, host_ip, role };
+  if (profVal === '__new__') {
+    bodyObj.create_profile = true;
+    const npn = document.getElementById('newProfileName').value.trim();
+    if (npn) bodyObj.new_profile_name = npn;
+  } else {
+    bodyObj.profile_id = parseInt(profVal, 10);
+  }
+  const res = await fetch('/api/admin/devices/pair', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyObj),
+  });
+  if (!res.ok) return showToast('Could not generate QR code');
+  const data = await res.json();
+  lastGeneratedToken = data.pairing_token || data.token || '';
+  document.getElementById('qrBox').style.display = 'block';
+  document.getElementById('qrSvg').innerHTML = data.qr_svg;
+  document.getElementById('qrLabel').textContent = `Scan to connect ${data.device.device_name}`;
+  loadOverview();
+}
+
+function copyPairingToken() {
+  if (!lastGeneratedToken) return;
+  navigator.clipboard.writeText(lastGeneratedToken).then(() => showToast('Pairing token copied'));
+}
+
+async function assignDeviceProfile(deviceId, profileId) {
+  const res = await fetch(`/api/admin/devices/${deviceId}/profile`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ profile_id: parseInt(profileId, 10) }),
+  });
+  if (res.ok) {
+    showToast('Profile updated');
+    loadOverview();
+  }
+}
+
+async function revokeDevice(id) {
+  await fetch(`/api/admin/devices/${id}/revoke`, { method: 'POST' });
+  showToast('Device removed');
+  loadOverview();
+}
+
+async function clearRevokedHistory() {
+  const res = await fetch('/api/admin/devices/revoked', { method: 'DELETE' });
+  if (res.ok) {
+    showToast('Revoked history cleared');
+    loadOverview();
+  }
+}
+
+async function browseFolder() {
+  const res = await fetch('/api/admin/browse-folder', { method: 'POST' });
+  const data = await res.json();
+  if (data.path) {
+    document.getElementById('drvPath').value = data.path;
+    if (!document.getElementById('drvName').value.trim()) {
+      const parts = data.path.replace(/\\/g, '/').split('/').filter(Boolean);
+      document.getElementById('drvName').value = parts[parts.length - 1] || 'Drive';
+    }
+  }
+}
+
+function addDrive() {
+  const name = document.getElementById('drvName').value.trim();
+  const path = document.getElementById('drvPath').value.trim();
+  if (!name || !path) return showToast('Enter both drive name and path');
+  drivesState[name] = path;
+  driveTiersState[name] = driveTiersState[name] || 'lower';
+  document.getElementById('drvName').value = '';
+  document.getElementById('drvPath').value = '';
+  saveDrives();
+}
+
+function removeDrive(name) {
+  delete drivesState[name];
+  delete driveTiersState[name];
+  saveDrives();
+}
+
+async function setDriveTier(name, speed_tier) {
+  const res = await fetch(`/api/admin/drives/${encodeURIComponent(name)}/tier`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ speed_tier }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    return showToast(err.detail || 'Update failed');
+  }
+  showToast(speed_tier === 'fastest' ? `${name}: Fastest` : `${name}: Standard`);
+  loadOverview();
+}
+
+async function saveDrives() {
+  const res = await fetch('/api/admin/drives', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ drives: drivesState, drive_tiers: driveTiersState }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    return showToast(err.detail || 'Save failed');
+  }
+  showToast('Storage updated & rescanning');
+  loadOverview();
+}
+
+async function createProfile() {
+  const name = document.getElementById('profCreateName').value.trim();
+  if (!name) return showToast('Enter profile name');
+  const res = await fetch('/api/admin/profiles', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  if (res.ok) {
+    document.getElementById('profCreateName').value = '';
+    showToast('Profile created');
+    loadOverview();
+  }
+}
+
+async function renameProfile(id, currentName) {
+  const next = prompt('Profile name:', currentName || '');
+  if (!next || !next.trim()) return;
+  const res = await fetch(`/api/admin/profiles/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: next.trim() }),
+  });
+  if (res.ok) {
+    showToast('Profile renamed');
+    loadOverview();
+  }
+}
+
+async function deleteProfile(id) {
+  const res = await fetch(`/api/admin/profiles/${id}`, { method: 'DELETE' });
+  if (res.ok) {
+    showToast('Profile deleted');
+    loadOverview();
+  }
+}
+
+function renderAudit(items) {
+  const box = document.getElementById('auditList');
+  box.innerHTML = '';
+  for (const a of (items || [])) {
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    row.innerHTML = `
+      <div><strong>${esc(a.action)}</strong> <span class="muted">${esc(a.target)}</span></div>
+      <div class="muted" style="font-size:11px;">${esc(a.created_at)}</div>
+    `;
+    box.appendChild(row);
+  }
+}
+
+async function loadAudit() {
+  const res = await fetch('/api/admin/audit?limit=50');
+  if (res.ok) renderAudit((await res.json()).items || []);
+}
+
+async function saveNetworkMode() {
+  const network_mode = document.getElementById('netModeSelect').value;
+  const res = await fetch('/api/admin/network-mode', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ network_mode }),
+  });
+  if (res.ok) { showToast('Network mode saved'); loadOverview(); }
+}
+
+async function saveTlsMode() {
+  const tls_enabled = document.getElementById('tlsModeSelect').value === 'true';
+  const res = await fetch('/api/admin/tls', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tls_enabled }),
+  });
+  if (res.ok) { showToast('HTTPS mode saved (restart server to apply)'); loadOverview(); }
+}
+
+async function regenTlsCert() {
+  const res = await fetch('/api/admin/tls/regenerate', { method: 'POST' });
+  if (res.ok) { showToast('Cert regenerated'); loadOverview(); }
+}
+
+async function rotateAll() {
+  await fetch('/api/admin/tokens/rotate', { method: 'POST' });
+  document.getElementById('qrBox').style.display = 'none';
+  showToast('All tokens rotated');
+  loadOverview();
+}
+
+function onTunnelProviderChange() {
+  const prov = document.getElementById('tunnelProviderSelect').value;
+  document.getElementById('advTunnelBinRow').style.display = (prov === 'cloudflared' || prov === 'rathole') ? 'flex' : 'none';
+  document.getElementById('advTunnelCfRow').style.display = prov === 'cloudflared' ? 'flex' : 'none';
+  document.getElementById('advTunnelRhRow').style.display = prov === 'rathole' ? 'flex' : 'none';
+}
+
+async function saveAdvancedTunnel() {
+  const provider = document.getElementById('tunnelProviderSelect').value;
+  const binary_path = document.getElementById('tunnelBinaryInput').value.trim();
+  const rathole_config_path = document.getElementById('tunnelRatholeCfgInput').value.trim();
+  const auto_start = document.getElementById('tunnelAutoStartCheck').checked;
+  const cfTok = document.getElementById('tunnelCfTokenInput').value.trim();
+  const remote_url = document.getElementById('remoteUrlInput').value.trim();
+  const mtls_enabled = document.getElementById('mtlsCheck').checked;
+
+  const r1 = await fetch('/api/admin/tunnel/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      provider,
+      binary_path,
+      rathole_config_path,
+      auto_start,
+      ...(cfTok ? { cloudflared_token: cfTok } : {}),
+    }),
+  });
+  const r2 = await fetch('/api/admin/network', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ remote_url, mtls_enabled }),
+  });
+  if (!r1.ok || !r2.ok) return showToast('Failed to save advanced settings');
+  document.getElementById('tunnelCfTokenInput').value = '';
+  showToast('Advanced settings saved');
+  loadOverview();
+}
+
+async function startAdvTunnel() {
+  await saveAdvancedTunnel();
+  const res = await fetch('/api/admin/tunnel/start', { method: 'POST' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    return showToast(err.detail || 'Start failed');
+  }
+  renderOnlineStatus(await res.json());
+}
+
+async function stopAdvTunnel() {
+  const res = await fetch('/api/admin/tunnel/stop', { method: 'POST' });
+  if (res.ok) renderOnlineStatus(await res.json());
+}
+
+loadOverview();
+</script>
+</body>
+</html>

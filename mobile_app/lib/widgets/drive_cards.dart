@@ -59,6 +59,8 @@ class WalletCardWidget extends StatefulWidget {
   final String badge;
   final bool isOffline;
   final String? pathText;
+  final String? healthLabel;
+  final String? tierLabel;
 
   const WalletCardWidget({
     super.key,
@@ -67,6 +69,8 @@ class WalletCardWidget extends StatefulWidget {
     required this.badge,
     this.isOffline = false,
     this.pathText,
+    this.healthLabel,
+    this.tierLabel,
   });
 
   @override
@@ -121,24 +125,79 @@ class _WalletCardWidgetState extends State<WalletCardWidget> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 if (widget.badge.isNotEmpty)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      color: isOffline ? Colors.redAccent.withValues(alpha: 0.16) : Colors.transparent,
-                      border: Border.all(
-                        color: isOffline
-                            ? Colors.redAccent.withValues(alpha: 0.6)
-                            : (isDark ? Colors.white38 : Colors.black26),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: isOffline ? Colors.redAccent.withValues(alpha: 0.16) : Colors.transparent,
+                          border: Border.all(
+                            color: isOffline
+                                ? Colors.redAccent.withValues(alpha: 0.6)
+                                : (isDark ? Colors.white38 : Colors.black26),
+                          ),
+                        ),
+                        child: Text(
+                          widget.badge,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: isOffline ? Colors.redAccent : (isDark ? Colors.white : Colors.black87),
+                          ),
+                        ),
                       ),
-                    ),
-                    child: Text(
-                      widget.badge,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: isOffline ? Colors.redAccent : (isDark ? Colors.white : Colors.black87),
-                      ),
-                    ),
+                      if ((widget.tierLabel != null && widget.tierLabel!.isNotEmpty) ||
+                          (widget.healthLabel != null && widget.healthLabel!.isNotEmpty))
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (widget.tierLabel != null && widget.tierLabel!.isNotEmpty)
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                margin: EdgeInsets.only(
+                                  right: (widget.healthLabel != null && widget.healthLabel!.isNotEmpty) ? 6 : 0,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: widget.tierLabel!.startsWith('Fastest')
+                                      ? const Color(0xFF38BDF8).withValues(alpha: 0.16)
+                                      : (isDark ? Colors.white10 : Colors.black12),
+                                ),
+                                child: Text(
+                                  widget.tierLabel!,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    color: widget.tierLabel!.startsWith('Fastest')
+                                        ? const Color(0xFF38BDF8)
+                                        : (isDark ? Colors.white70 : Colors.black87),
+                                  ),
+                                ),
+                              ),
+                            if (widget.healthLabel != null && widget.healthLabel!.isNotEmpty)
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: widget.healthLabel == 'Low Space' || widget.healthLabel == 'Check Disk'
+                                      ? Colors.amber.withValues(alpha: 0.2)
+                                      : const Color(0xFF4ADE80).withValues(alpha: 0.14),
+                                ),
+                                child: Text(
+                                  widget.healthLabel!,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    color: widget.healthLabel == 'Low Space' || widget.healthLabel == 'Check Disk'
+                                        ? Colors.amber
+                                        : const Color(0xFF4ADE80),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                    ],
                   )
                 else
                   const SizedBox.shrink(),
@@ -236,6 +295,9 @@ class DriveCarousel extends StatelessWidget {
             itemBuilder: (ctx, i) {
               final d = drives[i] as Map<String, dynamic>;
               final isCenter = i == carouselIndex;
+              final tier = (d['speed_tier'] as String?) ?? 'lower';
+              final isCache = d['is_cache_drive'] == true;
+              final tierLabel = tier == 'fastest' ? (isCache ? 'Fastest · Cache' : 'Fastest') : 'Lower';
               return AnimatedScale(
                 scale: isCenter ? 1.0 : 0.93,
                 duration: const Duration(milliseconds: 260),
@@ -250,6 +312,7 @@ class DriveCarousel extends StatelessWidget {
                         : '${d['drive']} • Disconnected',
                     badge: d['available'] == true ? 'Online' : 'Offline',
                     pathText: d['path'] as String?,
+                    tierLabel: tierLabel,
                   ),
                 ),
               );

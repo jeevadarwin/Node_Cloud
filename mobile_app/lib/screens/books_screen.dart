@@ -1,20 +1,20 @@
 import 'dart:async';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import '../services/api_client.dart';
-import '../services/audio_controller.dart';
+import '../widgets/auth_network_image.dart';
+import '../widgets/dialogs.dart';
+import '../widgets/reader_sheets.dart';
 
 class BooksScreen extends StatefulWidget {
   final CloudApiClient api;
-  final AudioController audio;
   final String? activeDrive;
 
   const BooksScreen({
     super.key,
     required this.api,
-    required this.audio,
     this.activeDrive,
   });
 
@@ -23,9 +23,7 @@ class BooksScreen extends StatefulWidget {
 }
 
 class _BooksScreenState extends State<BooksScreen> {
-  Map<String, dynamic>? _status;
   List<dynamic> _items = [];
-  List<dynamic> _continueListening = [];
   List<Map<String, dynamic>> _drives = [];
   String? _selectedDrive;
   String _query = '';
@@ -52,13 +50,12 @@ class _BooksScreenState extends State<BooksScreen> {
       if (!mounted) return;
       final drives = (st['drives'] as List<dynamic>? ?? [])
           .map((e) => Map<String, dynamic>.from(e as Map))
+          .where((d) => d['available'] == true)
           .toList();
       setState(() {
-        _status = st;
         _drives = drives;
-        if (_selectedDrive == null && drives.isNotEmpty) {
-          final avail = drives.firstWhere((d) => d['available'] == true, orElse: () => drives.first);
-          _selectedDrive = avail['drive'] as String?;
+        if (_selectedDrive == null || !drives.any((d) => d['drive'] == _selectedDrive)) {
+          _selectedDrive = drives.isNotEmpty ? drives.first['drive'] as String? : null;
         }
       });
     } catch (_) {}
@@ -66,11 +63,10 @@ class _BooksScreenState extends State<BooksScreen> {
 
   Future<void> _loadBooks() async {
     try {
-      final data = await widget.api.getBooks(q: _query);
+      final data = await widget.api.getBooks(q: _query, includeOffline: true);
       if (!mounted) return;
       setState(() {
         _items = (data['items'] as List<dynamic>?) ?? [];
-        _continueListening = (data['continue_listening'] as List<dynamic>?) ?? [];
         _loading = false;
       });
     } catch (_) {
@@ -82,7 +78,7 @@ class _BooksScreenState extends State<BooksScreen> {
     if (_selectedDrive == null) return;
     final files = await FilePicker.pickFiles(
       type: FileType.custom,
-      allowedExtensions: ['epub', 'pdf', 'txt', 'md', 'py', 'docx', 'doc', 'pptx', 'ppt'],
+      allowedExtensions: ['pdf', 'epub', 'txt', 'md'],
     );
     if (files.isEmpty) return;
     setState(() {
@@ -102,7 +98,7 @@ class _BooksScreenState extends State<BooksScreen> {
       await _loadBooks();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Uploaded ${files.length} book(s)')),
+          SnackBar(content: Text('Saved ${files.length} book(s)')),
         );
       }
     } catch (e) {
@@ -120,200 +116,8 @@ class _BooksScreenState extends State<BooksScreen> {
     }
   }
 
-  Color _statusColor(String status) {
-    switch (status) {
-      case 'ready':
-        return const Color(0xFF4ADE80);
-      case 'converting':
-      case 'queued':
-        return const Color(0xFF38BDF8);
-      case 'failed':
-        return Colors.redAccent;
-      default:
-        return Colors.white60;
-    }
-  }
-
-  Future<void> _showHddBookPicker() async {
-    if (_drives.isEmpty) return;
-    String pickerDrive = _selectedDrive ?? (_drives.first['drive'] as String);
-    String currentPath = '';
-    List<dynamic> entries = [];
-    bool loading = true;
-    String? errorMsg;
-
-    Future<void> loadDir(StateSetter setModalState) async {
-      setModalState(() {
-        loading = true;
-        errorMsg = null;
-      });
-      try {
-        final raw = await widget.api.getFiles(pickerDrive, currentPath);
-        final filtered = raw.where((e) {
-          final m = e as Map<String, dynamic>;
-          if (m['is_dir'] == true) return true;
-          final name = (m['name'] as String? ?? '').toLowerCase();
-          return const ['.pdf', '.epub', '.txt', '.md', '.py', '.docx', '.doc', '.pptx', '.ppt']
-              .any((ext) => name.endsWith(ext));
-        }).toList();
-        setModalState(() {
-          entries = filtered;
-          loading = false;
-        });
-      } catch (e) {
-        setModalState(() {
-          errorMsg = e.toString();
-          loading = false;
-        });
-      }
-    }
-
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: const Color(0xFF141417),
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
-      builder: (ctx) {
-        bool initialized = false;
-        return StatefulBuilder(
-          builder: (ctx, setModalState) {
-            if (!initialized) {
-              initialized = true;
-              Future.microtask(() => loadDir(setModalState));
-            }
-            return SafeArea(
-              child: SizedBox(
-                height: MediaQuery.of(ctx).size.height * 0.72,
-                child: Column(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
-                      child: Row(
-                        children: [
-                          if (currentPath.isNotEmpty)
-                            IconButton(
-                              icon: const Icon(Icons.arrow_back, color: Colors.white),
-                              onPressed: () {
-                                final parts = currentPath.split('/')..removeLast();
-                                currentPath = parts.join('/');
-                                loadDir(setModalState);
-                              },
-                            ),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  'Select Document / Book from HDD',
-                                  style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700),
-                                ),
-                                Text(
-                                  currentPath.isEmpty ? '$pickerDrive:/' : '$pickerDrive:/$currentPath',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(color: Colors.white54, fontSize: 12),
-                                ),
-                              ],
-                            ),
-                          ),
-                          DropdownButton<String>(
-                            value: pickerDrive,
-                            dropdownColor: const Color(0xFF1E1E24),
-                            style: const TextStyle(color: Colors.white, fontSize: 13),
-                            underline: const SizedBox.shrink(),
-                            items: _drives
-                                .where((d) => d['available'] == true)
-                                .map((d) => DropdownMenuItem<String>(
-                                      value: d['drive'] as String,
-                                      child: Text(d['drive'] as String),
-                                    ))
-                                .toList(),
-                            onChanged: (v) {
-                              if (v == null) return;
-                              pickerDrive = v;
-                              currentPath = '';
-                              loadDir(setModalState);
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                    const Divider(height: 1, color: Colors.white12),
-                    Expanded(
-                      child: loading
-                          ? const Center(child: CircularProgressIndicator())
-                          : errorMsg != null
-                              ? Center(child: Text(errorMsg!, style: const TextStyle(color: Colors.redAccent)))
-                              : entries.isEmpty
-                                  ? const Center(
-                                      child: Text('No folders or supported documents here', style: TextStyle(color: Colors.white54)),
-                                    )
-                                  : ListView.builder(
-                                      itemCount: entries.length,
-                                      itemBuilder: (_, i) {
-                                        final item = entries[i] as Map<String, dynamic>;
-                                        final isDir = item['is_dir'] == true;
-                                        final name = item['name'] as String? ?? '';
-                                        final path = item['path'] as String? ?? name;
-                                        return ListTile(
-                                          leading: Icon(
-                                            isDir ? Icons.folder : Icons.picture_as_pdf,
-                                            color: isDir ? const Color(0xFF38BDF8) : const Color(0xFF4ADE80),
-                                          ),
-                                          title: Text(name, style: const TextStyle(color: Colors.white, fontSize: 14)),
-                                          subtitle: isDir
-                                              ? null
-                                              : Text(
-                                                  'Tap to add to Books',
-                                                  style: const TextStyle(color: Colors.white54, fontSize: 11),
-                                                ),
-                                          onTap: () async {
-                                            if (isDir) {
-                                              currentPath = path;
-                                              loadDir(setModalState);
-                                            } else {
-                                              Navigator.pop(ctx);
-                                              setState(() => _uploading = true);
-                                              try {
-                                                await widget.api.importBookFromHdd(pickerDrive, path);
-                                                await _loadBooks();
-                                                if (mounted) {
-                                                  ScaffoldMessenger.of(context).showSnackBar(
-                                                    SnackBar(content: Text('Added "$name" from $pickerDrive')),
-                                                  );
-                                                }
-                                              } catch (e) {
-                                                if (mounted) {
-                                                  ScaffoldMessenger.of(context).showSnackBar(
-                                                    SnackBar(content: Text('Import failed: $e')),
-                                                  );
-                                                }
-                                              } finally {
-                                                if (mounted) setState(() => _uploading = false);
-                                              }
-                                            }
-                                          },
-                                        );
-                                      },
-                                    ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
-    final audiblezOk = _status?['audiblez_available'] == true;
-    final espeakOk = _status?['espeak_available'] == true;
-    final missingDeps = _status != null && (!audiblezOk || !espeakOk);
-    final installCmds = (_status?['install_commands'] as Map<String, dynamic>?) ?? {};
-
     return Scaffold(
       backgroundColor: const Color(0xFF09090B),
       appBar: AppBar(
@@ -322,6 +126,12 @@ class _BooksScreenState extends State<BooksScreen> {
         title: Text('Books • ${_items.length}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
         actions: [
           IconButton(
+            tooltip: 'Reading Stats',
+            icon: const Icon(Icons.auto_graph, size: 20),
+            onPressed: () => showBooksAnalyticsSheet(context, widget.api),
+          ),
+          IconButton(
+            tooltip: 'Rescan',
             icon: const Icon(Icons.refresh, size: 20),
             onPressed: () async {
               await widget.api.scanBooks();
@@ -336,713 +146,1219 @@ class _BooksScreenState extends State<BooksScreen> {
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 1180),
                 child: RefreshIndicator(
-              onRefresh: _loadBooks,
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-                children: [
-                  if (missingDeps)
-                    Container(
-                      margin: const EdgeInsets.only(bottom: 12),
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.amber.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: Colors.amber.withValues(alpha: 0.4)),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text('Missing PC Dependencies', style: TextStyle(color: Colors.amber, fontWeight: FontWeight.w700, fontSize: 13)),
-                          const SizedBox(height: 6),
-                          if (!audiblezOk && installCmds['audiblez'] != null)
-                            _cmdChip(installCmds['audiblez'] as String),
-                          if (!espeakOk && installCmds['espeak'] != null)
-                            _cmdChip(installCmds['espeak'] as String),
-                        ],
-                      ),
-                    ),
-                  Row(
+                  onRefresh: _loadBooks,
+                  child: ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
                     children: [
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          initialValue: _selectedDrive,
-                          dropdownColor: const Color(0xFF141417),
-                          style: const TextStyle(color: Colors.white, fontSize: 13),
-                          decoration: InputDecoration(
-                            labelText: 'Drive',
-                            labelStyle: const TextStyle(color: Colors.white60, fontSize: 12),
-                            filled: true,
-                            fillColor: const Color(0xFF141417),
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                          ),
-                          items: _drives.map((d) {
-                            return DropdownMenuItem<String>(
-                              value: d['drive'] as String,
-                              child: Text('${d['drive']} (${d['path']})'),
-                            );
-                          }).toList(),
-                          onChanged: (v) => setState(() => _selectedDrive = v),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton.icon(
-                        onPressed: _uploading ? null : _uploadBook,
-                        icon: _uploading
-                            ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                            : const Icon(Icons.upload_file, size: 18),
-                        label: const Text('Upload'),
-                      ),
-                      const SizedBox(width: 8),
-                      OutlinedButton.icon(
-                        onPressed: _drives.isEmpty ? null : _showHddBookPicker,
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.white,
-                          side: const BorderSide(color: Colors.white24),
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                        ),
-                        icon: const Icon(Icons.storage, size: 18),
-                        label: const Text('HDD'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  if (_uploading)
-                    Container(
-                      margin: const EdgeInsets.only(bottom: 10),
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF141417),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.45)),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                      Row(
                         children: [
-                          Row(
-                            children: [
-                              const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF38BDF8)),
+                          Expanded(
+                            child: DropdownButtonFormField<String>(
+                              initialValue: _selectedDrive,
+                              dropdownColor: const Color(0xFF141417),
+                              style: const TextStyle(color: Colors.white, fontSize: 13),
+                              decoration: InputDecoration(
+                                labelText: 'Drive',
+                                labelStyle: const TextStyle(color: Colors.white60, fontSize: 12),
+                                filled: true,
+                                fillColor: const Color(0xFF141417),
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
                               ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  'Uploading ${_uploadLabel.isNotEmpty ? _uploadLabel : "book"}...',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
-                                ),
-                              ),
-                              Text(
-                                '${(_uploadProgress * 100).toStringAsFixed(0)}%',
-                                style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 13, fontWeight: FontWeight.w700),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(6),
-                            child: LinearProgressIndicator(
-                              value: _uploadProgress > 0 ? _uploadProgress : null,
-                              minHeight: 6,
-                              backgroundColor: Colors.white12,
-                              valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF38BDF8)),
+                              items: _drives.map((d) {
+                                return DropdownMenuItem<String>(
+                                  value: d['drive'] as String,
+                                  child: Text('${d['drive']} (${d['path']})'),
+                                );
+                              }).toList(),
+                              onChanged: (v) => setState(() => _selectedDrive = v),
                             ),
                           ),
+                          if (!widget.api.isReadOnly) ...[
+                            const SizedBox(width: 8),
+                            FilledButton.icon(
+                              onPressed: _uploading || _selectedDrive == null ? null : _uploadBook,
+                              icon: _uploading
+                                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                                  : const Icon(Icons.upload_file, size: 18),
+                              label: const Text('Upload'),
+                            ),
+                          ],
                         ],
                       ),
-                    ),
-                  TextField(
-                    style: const TextStyle(color: Colors.white),
-                    decoration: InputDecoration(
-                      hintText: 'Search books or authors...',
-                      hintStyle: const TextStyle(color: Colors.white54),
-                      prefixIcon: const Icon(Icons.search, color: Colors.white54, size: 20),
-                      filled: true,
-                      fillColor: const Color(0xFF141417),
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                    ),
-                    onChanged: (v) {
-                      _query = v;
-                      _loadBooks();
-                    },
-                  ),
-                  if (_continueListening.isNotEmpty) ...[
-                    const SizedBox(height: 16),
-                    const Text('Continue Listening', style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      height: 170,
-                      child: ListView.builder(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: _continueListening.length,
-                        itemBuilder: (_, idx) {
-                          final b = _continueListening[idx] as Map<String, dynamic>;
-                          final bid = b['id'] as int;
-                          final dur = ((b['duration_seconds'] as num?) ?? 0).toDouble();
-                          final pos = ((b['resume_position_seconds'] as num?) ?? 0).toDouble();
-                          final prog = dur > 0 ? (pos / dur).clamp(0.0, 1.0) : 0.0;
-                          return GestureDetector(
-                            onTap: () => _openBook(bid),
-                            child: Container(
-                              width: 106,
-                              margin: const EdgeInsets.only(right: 10),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+                      const SizedBox(height: 10),
+                      if (_uploading)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF141417),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.45)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
                                 children: [
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(10),
-                                    child: CachedNetworkImage(
-                                      imageUrl: widget.api.bookCoverUrl(bid),
-                                      width: 106,
-                                      height: 132,
-                                      fit: BoxFit.cover,
-                                      errorWidget: (_, _, _) => Container(width: 106, height: 132, color: const Color(0xFF18181B)),
+                                  const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF38BDF8)),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      'Uploading ${_uploadLabel.isNotEmpty ? _uploadLabel : "book"}...',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
                                     ),
                                   ),
-                                  const SizedBox(height: 4),
-                                  LinearProgressIndicator(value: prog, minHeight: 3, backgroundColor: Colors.white12),
-                                  const SizedBox(height: 4),
                                   Text(
-                                    b['title'] as String? ?? '',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                                    '${(_uploadProgress * 100).toStringAsFixed(0)}%',
+                                    style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 13, fontWeight: FontWeight.w700),
                                   ),
                                 ],
                               ),
-                            ),
-                          );
+                              const SizedBox(height: 8),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(6),
+                                child: LinearProgressIndicator(
+                                  value: _uploadProgress > 0 ? _uploadProgress : null,
+                                  minHeight: 6,
+                                  backgroundColor: Colors.white12,
+                                  valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF38BDF8)),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      TextField(
+                        style: const TextStyle(color: Colors.white),
+                        decoration: InputDecoration(
+                          hintText: 'Search books or authors...',
+                          hintStyle: const TextStyle(color: Colors.white54),
+                          prefixIcon: const Icon(Icons.search, color: Colors.white54, size: 20),
+                          filled: true,
+                          fillColor: const Color(0xFF141417),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                        ),
+                        onChanged: (v) {
+                          _query = v;
+                          _loadBooks();
                         },
                       ),
-                    ),
-                  ],
-                  const SizedBox(height: 16),
-                  if (_items.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 48),
-                      child: Center(
-                        child: Text('No books yet. Upload .epub, .pdf, or .txt', style: TextStyle(color: Colors.white54)),
-                      ),
-                    )
-                  else
-                    GridView.builder(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      itemCount: _items.length,
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: MediaQuery.sizeOf(context).width >= 1050
-                            ? 6
-                            : (MediaQuery.sizeOf(context).width >= 720 ? 4 : 3),
-                        mainAxisSpacing: 10,
-                        crossAxisSpacing: 10,
-                        childAspectRatio: 0.56,
-                      ),
-                      itemBuilder: (_, idx) {
-                        final b = _items[idx] as Map<String, dynamic>;
-                        final bid = b['id'] as int;
-                        final status = (b['audiobook_status'] as String?) ?? 'none';
-                        return GestureDetector(
-                          onTap: () => _openBook(bid),
-                          child: Container(
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF141417),
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: Colors.white10),
-                            ),
-                            clipBehavior: Clip.antiAlias,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(
-                                  child: CachedNetworkImage(
-                                    imageUrl: widget.api.bookCoverUrl(bid),
-                                    width: double.infinity,
-                                    fit: BoxFit.cover,
-                                    errorWidget: (_, _, _) => Container(color: const Color(0xFF18181B)),
-                                  ),
-                                ),
-                                Padding(
-                                  padding: const EdgeInsets.all(6),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        b['title'] as String? ?? '',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
-                                      ),
-                                      Text(
-                                        (b['author'] as String?) ?? 'Unknown',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(color: Colors.white54, fontSize: 10),
-                                      ),
-                                      const SizedBox(height: 3),
-                                      Text(
-                                        '${(b['format'] ?? '').toString().toUpperCase()} • $status',
-                                        style: TextStyle(color: _statusColor(status), fontSize: 9, fontWeight: FontWeight.w700),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
+                      const SizedBox(height: 16),
+                      if (_items.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 48),
+                          child: Center(
+                            child: Text('No books available in storage. Upload .pdf, .epub, or .txt', style: TextStyle(color: Colors.white54)),
                           ),
-                        );
-                      },
-                    ),
-                ],
+                        )
+                      else
+                        GridView.builder(
+                          shrinkWrap: true,
+                          physics: const NeverScrollableScrollPhysics(),
+                          itemCount: _items.length,
+                          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: MediaQuery.sizeOf(context).width >= 1050
+                                ? 6
+                                : (MediaQuery.sizeOf(context).width >= 720 ? 4 : 3),
+                            mainAxisSpacing: 10,
+                            crossAxisSpacing: 10,
+                            childAspectRatio: 0.58,
+                          ),
+                          itemBuilder: (_, idx) {
+                            final b = _items[idx] as Map<String, dynamic>;
+                            final bid = b['id'] as int;
+                            final pages = (b['chapter_count'] as int?) ?? 0;
+                            final fmt = (b['format'] ?? '').toString().toUpperCase();
+                            final available = b['available'] != false;
+                            final reason = b['unavailable_reason'] as String?;
+                            final progressPct = ((b['progress_pct'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 100.0);
+
+                            return GestureDetector(
+                              onTap: () => _handleBookTap(b),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF141417),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: available ? Colors.white10 : Colors.amber.withValues(alpha: 0.4),
+                                  ),
+                                ),
+                                clipBehavior: Clip.antiAlias,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: [
+                                          Opacity(
+                                            opacity: available ? 1.0 : 0.45,
+                                            child: AuthNetworkImage(
+                                              url: widget.api.bookCoverUrl(bid),
+                                              api: widget.api,
+                                              width: double.infinity,
+                                              fit: BoxFit.cover,
+                                              errorWidget: (_, _, _) => Container(
+                                                color: const Color(0xFF18181B),
+                                                child: const Center(
+                                                  child: Icon(Icons.picture_as_pdf_outlined, color: Colors.white38, size: 32),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          if (!available)
+                                            Positioned(
+                                              top: 6,
+                                              left: 6,
+                                              child: Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                                                decoration: BoxDecoration(
+                                                  color: reason == 'file_missing'
+                                                      ? Colors.redAccent.withValues(alpha: 0.9)
+                                                      : Colors.amber.withValues(alpha: 0.9),
+                                                  borderRadius: BorderRadius.circular(6),
+                                                ),
+                                                child: Text(
+                                                  reason == 'file_missing' ? 'Missing File' : 'Offline',
+                                                  style: const TextStyle(color: Colors.black, fontSize: 9, fontWeight: FontWeight.w800),
+                                                ),
+                                              ),
+                                            ),
+                                          if (progressPct > 0)
+                                            Positioned(
+                                              left: 0,
+                                              right: 0,
+                                              bottom: 0,
+                                              child: LinearProgressIndicator(
+                                                value: progressPct / 100.0,
+                                                minHeight: 3,
+                                                backgroundColor: Colors.black54,
+                                                valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF38BDF8)),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                    Padding(
+                                      padding: const EdgeInsets.all(6),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            b['title'] as String? ?? '',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                                          ),
+                                          Text(
+                                            (b['author'] as String?) ?? 'Unknown',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(color: Colors.white54, fontSize: 10),
+                                          ),
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            pages > 0 ? '$fmt • $pages ${fmt == "PDF" ? "pages" : "ch"}' : fmt,
+                                            style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 9, fontWeight: FontWeight.w700),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                    ],
+                  ),
+                ),
               ),
             ),
-            ),
-          ),
     );
   }
 
-  Widget _cmdChip(String cmd) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 4),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(cmd, style: const TextStyle(color: Colors.white, fontSize: 11, fontFamily: 'monospace')),
-          ),
-          IconButton(
-            icon: const Icon(Icons.copy, size: 15, color: Colors.amber),
-            onPressed: () {
-              Clipboard.setData(ClipboardData(text: cmd));
-              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Copied command')));
-            },
-          ),
-        ],
-      ),
-    );
+  Future<void> _handleBookTap(Map<String, dynamic> b) async {
+    final bid = b['id'] as int;
+    final available = b['available'] != false;
+    final reason = b['unavailable_reason'] as String?;
+
+    if (!available && reason == 'file_missing') {
+      if (widget.api.isReadOnly) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Book file is missing from storage.')),
+        );
+        return;
+      }
+      final relinked = await showRelinkBookDialog(context, api: widget.api, book: b);
+      if (relinked) await _loadBooks();
+      return;
+    }
+    if (!available && reason == 'drive_offline') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Drive ${b['drive'] ?? ''} is currently offline.')),
+      );
+      return;
+    }
+    await _openBook(bid);
   }
 
   Future<void> _openBook(int bookId) async {
-    final voices = (_status?['voices'] as List<dynamic>?) ?? [];
-    await Navigator.of(context).push(
+    final deleted = await Navigator.of(context).push<Map<String, dynamic>>(
       MaterialPageRoute(
         builder: (_) => BookDetailScreen(
           api: widget.api,
-          audio: widget.audio,
           bookId: bookId,
-          voices: voices,
         ),
       ),
     );
-    _loadBooks();
+    await _loadBooks();
+    if (deleted != null && mounted) {
+      showUndoTrashSnackBar(
+        context,
+        api: widget.api,
+        trashId: deleted['trash_id'] as int?,
+        label: (deleted['title'] as String?) ?? 'Book',
+        onRestored: _loadBooks,
+      );
+    }
   }
 }
 
 class BookDetailScreen extends StatefulWidget {
   final CloudApiClient api;
-  final AudioController audio;
   final int bookId;
-  final List<dynamic> voices;
 
   const BookDetailScreen({
     super.key,
     required this.api,
-    required this.audio,
     required this.bookId,
-    required this.voices,
   });
 
   @override
   State<BookDetailScreen> createState() => _BookDetailScreenState();
 }
 
-class _BookDetailScreenState extends State<BookDetailScreen> {
+class _BookDetailScreenState extends State<BookDetailScreen> with WidgetsBindingObserver {
+  ReaderPreferences _prefs = const ReaderPreferences();
   Map<String, dynamic>? _book;
-  String _voice = 'af_heart';
-  double _speed = 1.0;
-  int _activeChapterIdx = 0;
-  bool _showLogs = false;
-  Timer? _pollTimer;
-  Timer? _progressTimer;
-  Timer? _sleepTimer;
-  String _sleepLabel = 'Off';
-  bool _stopAtChapterEnd = false;
+  Map<String, dynamic>? _content;
+  List<Map<String, dynamic>> _chapters = [];
+  final Map<int, Map<String, dynamic>> _chapterCache = {};
+  List<Map<String, dynamic>> _tocItems = [];
+  List<Map<String, dynamic>> _bookmarks = [];
+  List<Map<String, dynamic>> _annotations = [];
+
+  bool _loading = true;
+  bool _loadingChapter = false;
+  String? _error;
+  String? _unavailableReason;
+
+  // PDF state
+  int _currentPage = 0;
+  PageController? _pageCtrl;
+  final ScrollController _pdfContinuousCtrl = ScrollController();
+  bool _showThumbStrip = false;
+
+  // Text/EPUB chapter state
+  int _currentChapter = 0;
+  final ScrollController _textScrollCtrl = ScrollController();
+
+  // Cross-device resume banner
+  String? _resumeBannerText;
+  int? _resumeTargetPageOrChapter;
+
+  // Active reading timer
+  Timer? _readingTimer;
+  int _pendingSeconds = 0;
+  int _initialPageOrChapter = 0;
+  bool _isForeground = true;
 
   @override
   void initState() {
     super.initState();
-    _loadDetail();
-    widget.audio.addListener(_onAudioUpdate);
-    _progressTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      if (widget.audio.isPlaying) _saveProgress();
-    });
+    WidgetsBinding.instance.addObserver(this);
+    _initReader();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final active = state == AppLifecycleState.resumed;
+    if (!active && _isForeground) {
+      _isForeground = false;
+      _flushReadingSession();
+    } else if (active && !_isForeground) {
+      _isForeground = true;
+    }
   }
 
   @override
   void dispose() {
-    _pollTimer?.cancel();
-    _progressTimer?.cancel();
-    _sleepTimer?.cancel();
-    widget.audio.removeListener(_onAudioUpdate);
-    _saveProgress();
+    WidgetsBinding.instance.removeObserver(this);
+    _readingTimer?.cancel();
+    _flushReadingSession();
+    _saveCurrentProgress();
+    _pageCtrl?.dispose();
+    _pdfContinuousCtrl.dispose();
+    _textScrollCtrl.dispose();
     super.dispose();
   }
 
-  void _onAudioUpdate() {
-    if (!mounted) return;
-    if (_stopAtChapterEnd && widget.audio.duration > Duration.zero) {
-      final remain = widget.audio.duration - widget.audio.position;
-      if (remain.inSeconds <= 1 && widget.audio.isPlaying) {
-        _stopAtChapterEnd = false;
-        _sleepLabel = 'Off';
-        widget.audio.togglePlay();
+  Future<void> _initReader() async {
+    _prefs = await ReaderPreferences.load();
+    await _loadBook();
+    _readingTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (!_isForeground || _loading || _error != null) return;
+      _pendingSeconds += 15;
+      if (_pendingSeconds >= 30) {
+        _flushReadingSession();
       }
-    }
-    setState(() {});
-  }
-
-  Future<void> _loadDetail() async {
-    try {
-      final b = await widget.api.getBookDetail(widget.bookId);
-      if (!mounted) return;
-      setState(() {
-        _book = b;
-        _voice = (b['voice'] as String?) ?? _voice;
-        _speed = ((b['speed'] as num?) ?? _speed).toDouble().clamp(0.8, 1.5);
-        _activeChapterIdx = (b['resume_chapter_index'] as int?) ?? 0;
-      });
-      final st = b['audiobook_status'] as String? ?? 'none';
-      if (st == 'queued' || st == 'converting') {
-        _startPolling();
-      } else {
-        _pollTimer?.cancel();
-        _pollTimer = null;
-      }
-    } catch (_) {}
-  }
-
-  void _startPolling() {
-    _pollTimer?.cancel();
-    _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
-      await _loadDetail();
     });
   }
 
-  Future<void> _saveProgress() async {
-    final b = _book;
-    if (b == null) return;
-    final posSec = widget.audio.position.inMilliseconds / 1000.0;
-    if (posSec > 0) {
-      await widget.api.saveBookProgress(widget.bookId, posSec, _activeChapterIdx, widget.audio.speed);
+  Future<void> _flushReadingSession() async {
+    if (_pendingSeconds <= 0 || _book == null) return;
+    final secs = _pendingSeconds;
+    _pendingSeconds = 0;
+    final isPdf = (_book?['format'] ?? '').toString().toLowerCase() == 'pdf';
+    final currentPos = isPdf ? _currentPage : _currentChapter;
+    final delta = (currentPos - _initialPageOrChapter).abs();
+    _initialPageOrChapter = currentPos;
+    try {
+      await widget.api.recordBookReadingSession(
+        widget.bookId,
+        durationSec: secs,
+        pagesDelta: delta,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _saveCurrentProgress() async {
+    if (_book == null) return;
+    final isPdf = (_book?['format'] ?? '').toString().toLowerCase() == 'pdf';
+    if (isPdf) {
+      final pageCount = (_content?['page_count'] as int?) ?? (_book?['chapter_count'] as int?) ?? 0;
+      final pct = pageCount > 0 ? ((_currentPage + 1) / pageCount * 100.0).clamp(0.0, 100.0) : 0.0;
+      await widget.api.saveBookProgress(
+        widget.bookId,
+        _currentPage,
+        currentPage: _currentPage + 1,
+        progressPct: pct,
+        completed: pageCount > 0 && (_currentPage + 1) >= pageCount,
+      );
+    } else {
+      final totalCh = _chapters.isNotEmpty ? _chapters.length : 1;
+      final pct = ((_currentChapter + 1) / totalCh * 100.0).clamp(0.0, 100.0);
+      await widget.api.saveBookProgress(
+        widget.bookId,
+        _currentChapter,
+        currentChapter: _currentChapter,
+        progressPct: pct,
+        completed: totalCh > 0 && (_currentChapter + 1) >= totalCh,
+      );
     }
   }
 
-  Future<void> _playChapter(int chIdx, {Duration? startPosition}) async {
-    final b = _book;
-    if (b == null) return;
-    final chapters = (b['chapters'] as List<dynamic>?) ?? [];
-    final ch = chapters.cast<Map<String, dynamic>?>().firstWhere(
-          (c) => c?['chapter_index'] == chIdx,
-          orElse: () => null,
-        );
-    setState(() => _activeChapterIdx = chIdx);
-    await widget.audio.playExternalUrl(
-      id: 'book:${widget.bookId}:ch:$chIdx',
-      url: widget.api.bookStreamUrl(widget.bookId, chapterIndex: chIdx),
-      title: '${b['title']} • ${ch?['title'] ?? 'Chapter ${chIdx + 1}'}',
-      artist: (b['author'] as String?) ?? 'Audiobook',
-      album: (b['title'] as String?) ?? 'Audiobook',
-      startPosition: startPosition,
-      durationSeconds: ((ch?['duration_seconds'] as num?) ?? 0).round(),
-      playbackSpeed: _speed,
+  Future<void> _loadStudyData() async {
+    try {
+      final results = await Future.wait([
+        widget.api.getBookBookmarks(widget.bookId),
+        widget.api.getBookAnnotations(widget.bookId),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _bookmarks = ((results[0]['bookmarks'] as List?) ?? [])
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+        _annotations = ((results[1]['annotations'] as List?) ?? [])
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _loadBook() async {
+    try {
+      final detail = await widget.api.getBookDetail(widget.bookId);
+      if (!mounted) return;
+      if (detail['available'] == false) {
+        setState(() {
+          _book = detail;
+          _unavailableReason = detail['unavailable_reason'] as String? ?? 'file_missing';
+          _error = _unavailableReason == 'drive_offline'
+              ? 'Drive ${detail['drive'] ?? ''} is currently offline.'
+              : 'Book file is missing from storage.';
+          _loading = false;
+        });
+        return;
+      }
+
+      final fmt = (detail['format'] ?? '').toString().toLowerCase();
+      Map<String, dynamic>? stateResp;
+      try {
+        stateResp = await widget.api.getBookState(widget.bookId);
+      } catch (_) {}
+      await _loadStudyData();
+
+      if (fmt == 'pdf') {
+        final content = await widget.api.getBookContent(widget.bookId);
+        List<Map<String, dynamic>> toc = [];
+        try {
+          final tocResp = await widget.api.getBookToc(widget.bookId);
+          toc = ((tocResp['toc'] as List?) ?? [])
+              .map((e) => Map<String, dynamic>.from(e as Map))
+              .toList();
+        } catch (_) {}
+
+        if (!mounted) return;
+        final savedState = stateResp?['state'] as Map<String, dynamic>?;
+        final statePage = (savedState?['current_page'] as int?);
+        final resumePage = statePage != null && statePage > 0
+            ? statePage - 1
+            : ((content['resume_page'] as int?) ?? 0);
+        final pageCount = (content['page_count'] as int?) ?? 0;
+        final safePage = pageCount > 0 ? resumePage.clamp(0, pageCount - 1) : 0;
+
+        _pageCtrl?.dispose();
+        _pageCtrl = PageController(initialPage: safePage);
+        _initialPageOrChapter = safePage;
+
+        final lastDevice = savedState?['last_device_name'] as String?;
+        setState(() {
+          _book = detail;
+          _content = content;
+          _tocItems = toc;
+          _currentPage = safePage;
+          if (lastDevice != null && lastDevice.isNotEmpty && safePage > 0) {
+            _resumeBannerText = 'Resume from $lastDevice • Page ${safePage + 1}';
+            _resumeTargetPageOrChapter = safePage;
+          }
+          _loading = false;
+        });
+        _prefetchPdfPages(safePage, pageCount);
+      } else {
+        // EPUB / TXT / MD incremental chapters
+        List<Map<String, dynamic>> chapters = [];
+        try {
+          final chResp = await widget.api.getBookChapters(widget.bookId);
+          chapters = ((chResp['chapters'] as List?) ?? [])
+              .map((e) => Map<String, dynamic>.from(e as Map))
+              .toList();
+        } catch (_) {}
+
+        final savedState = stateResp?['state'] as Map<String, dynamic>?;
+        final savedCh = (savedState?['current_chapter'] as int?) ?? (detail['resume_chapter_index'] as int?) ?? 0;
+        final safeCh = chapters.isNotEmpty ? savedCh.clamp(0, chapters.length - 1) : 0;
+        _initialPageOrChapter = safeCh;
+
+        Map<String, dynamic>? fallbackContent;
+        if (chapters.isNotEmpty) {
+          final chData = await widget.api.getBookChapter(widget.bookId, safeCh);
+          _chapterCache[safeCh] = chData;
+          _prefetchChapter(safeCh + 1, chapters.length);
+        } else {
+          fallbackContent = await widget.api.getBookContent(widget.bookId);
+        }
+
+        if (!mounted) return;
+        final lastDevice = savedState?['last_device_name'] as String?;
+        setState(() {
+          _book = detail;
+          _chapters = chapters;
+          _tocItems = chapters;
+          _content = fallbackContent;
+          _currentChapter = safeCh;
+          if (lastDevice != null && lastDevice.isNotEmpty && safeCh > 0) {
+            _resumeBannerText = 'Resume from $lastDevice • Chapter ${safeCh + 1}';
+            _resumeTargetPageOrChapter = safeCh;
+          }
+          _loading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  void _prefetchPdfPages(int current, int total) {
+    for (final offset in [1, 2]) {
+      final target = current + offset;
+      if (target >= 0 && target < total && mounted) {
+        final url = widget.api.bookPageUrl(widget.bookId, target, scale: 1.6);
+        if (kIsWeb) {
+          unawaited(widget.api.getAuthenticatedBytes(url));
+        } else {
+          precacheImage(
+            CachedNetworkImageProvider(
+              url,
+              cacheKey: AuthNetworkImage.cacheKeyForUrl(
+                url,
+                serverId: widget.api.savedServerId,
+              ),
+              cacheManager: widget.api.pinnedCacheManager,
+            ),
+            context,
+          );
+        }
+      }
+    }
+  }
+
+  void _prefetchChapter(int idx, int total) {
+    if (idx < 0 || idx >= total || _chapterCache.containsKey(idx)) return;
+    unawaited(
+      widget.api.getBookChapter(widget.bookId, idx).then((data) {
+        _chapterCache[idx] = data;
+      }).catchError((_) {}),
     );
   }
 
-  void _pickSleepTimer() {
-    showModalBottomSheet(
+  Future<void> _goToChapter(int idx) async {
+    if (_chapters.isEmpty) return;
+    final safe = idx.clamp(0, _chapters.length - 1);
+    if (!_chapterCache.containsKey(safe)) {
+      setState(() => _loadingChapter = true);
+      try {
+        final data = await widget.api.getBookChapter(widget.bookId, safe);
+        _chapterCache[safe] = data;
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Failed to load chapter: $e')));
+        }
+      } finally {
+        if (mounted) setState(() => _loadingChapter = false);
+      }
+    }
+    if (!mounted) return;
+    setState(() => _currentChapter = safe);
+    if (_textScrollCtrl.hasClients) _textScrollCtrl.jumpTo(0);
+    _prefetchChapter(safe + 1, _chapters.length);
+    unawaited(_saveCurrentProgress());
+  }
+
+  void _goToPdfPage(int idx, int pageCount) {
+    final safe = idx.clamp(0, pageCount - 1);
+    setState(() => _currentPage = safe);
+    if (!_prefs.pdfContinuous && _pageCtrl != null && _pageCtrl!.hasClients) {
+      _pageCtrl!.jumpToPage(safe);
+    } else if (_prefs.pdfContinuous && _pdfContinuousCtrl.hasClients) {
+      final itemHeight = MediaQuery.sizeOf(context).height * 0.72;
+      _pdfContinuousCtrl.jumpTo((safe * itemHeight).clamp(0.0, _pdfContinuousCtrl.position.maxScrollExtent));
+    }
+    _prefetchPdfPages(safe, pageCount);
+    unawaited(_saveCurrentProgress());
+  }
+
+  bool get _isCurrentLocationBookmarked {
+    final isPdf = (_book?['format'] ?? '').toString().toLowerCase() == 'pdf';
+    if (isPdf) {
+      return _bookmarks.any((b) => (b['page_number'] as int?) == (_currentPage + 1));
+    }
+    return _bookmarks.any((b) => (b['chapter_index'] as int?) == _currentChapter);
+  }
+
+  Future<void> _toggleBookmark() async {
+    if (widget.api.isReadOnly) return;
+    final isPdf = (_book?['format'] ?? '').toString().toLowerCase() == 'pdf';
+    try {
+      if (_isCurrentLocationBookmarked) {
+        final match = _bookmarks.firstWhere(
+          (b) => isPdf
+              ? (b['page_number'] as int?) == (_currentPage + 1)
+              : (b['chapter_index'] as int?) == _currentChapter,
+        );
+        await widget.api.deleteBookBookmark(widget.bookId, match['id'] as int);
+      } else {
+        await widget.api.createBookBookmark(
+          widget.bookId,
+          pageNumber: isPdf ? (_currentPage + 1) : 1,
+          chapterIndex: isPdf ? 0 : _currentChapter,
+          label: isPdf ? 'Page ${_currentPage + 1}' : 'Chapter ${_currentChapter + 1}',
+        );
+      }
+      await _loadStudyData();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Bookmark error: $e')));
+      }
+    }
+  }
+
+  Future<void> _promptCreateAnnotation({String prefilledText = ''}) async {
+    if (widget.api.isReadOnly) return;
+    final isPdf = (_book?['format'] ?? '').toString().toLowerCase() == 'pdf';
+    final noteCtrl = TextEditingController();
+    var pickedColor = 'amber';
+    final ok = await showDialog<bool>(
       context: context,
-      backgroundColor: const Color(0xFF141417),
-      builder: (ctx) => SafeArea(
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDState) => AlertDialog(
+          backgroundColor: const Color(0xFF141417),
+          title: const Text('Add Highlight / Note', style: TextStyle(color: Colors.white, fontSize: 16)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (prefilledText.isNotEmpty)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.white10,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    '"$prefilledText"',
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white70, fontSize: 12, fontStyle: FontStyle.italic),
+                  ),
+                ),
+              TextField(
+                controller: noteCtrl,
+                maxLines: 3,
+                autofocus: true,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(
+                  hintText: 'Write your note...',
+                  hintStyle: TextStyle(color: Colors.white54),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  ('amber', const Color(0xFFF59E0B)),
+                  ('green', const Color(0xFF22C55E)),
+                  ('blue', const Color(0xFF38BDF8)),
+                  ('pink', const Color(0xFFF472B6)),
+                ].map((pair) {
+                  return GestureDetector(
+                    onTap: () => setDState(() => pickedColor = pair.$1),
+                    child: CircleAvatar(
+                      radius: 14,
+                      backgroundColor: pair.$2,
+                      child: pickedColor == pair.$1
+                          ? const Icon(Icons.check, size: 16, color: Colors.black)
+                          : null,
+                    ),
+                  );
+                }).toList(),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save')),
+          ],
+        ),
+      ),
+    );
+    if (ok == true) {
+      try {
+        await widget.api.createBookAnnotation(
+          widget.bookId,
+          pageNumber: isPdf ? (_currentPage + 1) : 1,
+          chapterIndex: isPdf ? 0 : _currentChapter,
+          selectedText: prefilledText,
+          note: noteCtrl.text.trim(),
+          color: pickedColor,
+        );
+        await _loadStudyData();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved note')));
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Save note failed: $e')));
+        }
+      }
+    }
+  }
+
+  Future<void> _jumpToPageDialog(int pageCount) async {
+    final ctrl = TextEditingController(text: '${_currentPage + 1}');
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF141417),
+        title: const Text('Go to Page', style: TextStyle(color: Colors.white, fontSize: 16)),
+        content: TextField(
+          controller: ctrl,
+          keyboardType: TextInputType.number,
+          autofocus: true,
+          style: const TextStyle(color: Colors.white),
+          decoration: InputDecoration(
+            hintText: '1 - $pageCount',
+            hintStyle: const TextStyle(color: Colors.white54),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () {
+              final p = int.tryParse(ctrl.text.trim());
+              if (p != null && p >= 1 && p <= pageCount) {
+                Navigator.pop(ctx, p - 1);
+              }
+            },
+            child: const Text('Go'),
+          ),
+        ],
+      ),
+    );
+    if (picked != null) {
+      _goToPdfPage(picked, pageCount);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final title = _book?['title'] as String? ?? 'Book Reader';
+    final fmt = (_book?['format'] ?? '').toString().toLowerCase();
+    final isPdf = fmt == 'pdf';
+    final pageCount = (_content?['page_count'] as int?) ?? 0;
+
+    return Scaffold(
+      backgroundColor: _prefs.backgroundColor,
+      appBar: AppBar(
+        backgroundColor: _prefs.surfaceColor,
+        foregroundColor: _prefs.textColor,
+        title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 15)),
+        actions: [
+          if (!_loading && _error == null) ...[
+            if (isPdf && pageCount > 0)
+              TextButton(
+                onPressed: () => _jumpToPageDialog(pageCount),
+                child: Text(
+                  '${_currentPage + 1} / $pageCount',
+                  style: const TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.w700),
+                ),
+              ),
+            IconButton(
+              tooltip: 'Study & Contents',
+              icon: const Icon(Icons.menu_book_outlined, size: 20),
+              onPressed: () => showReaderStudySheet(
+                context,
+                api: widget.api,
+                bookId: widget.bookId,
+                isPdf: isPdf,
+                tocItems: _tocItems,
+                bookmarks: _bookmarks,
+                annotations: _annotations,
+                onJumpToPageOrChapter: (target) {
+                  if (isPdf && pageCount > 0) {
+                    _goToPdfPage(target, pageCount);
+                  } else {
+                    _goToChapter(target);
+                  }
+                },
+                onRefreshStudyData: _loadStudyData,
+              ),
+            ),
+            if (!widget.api.isReadOnly)
+              IconButton(
+                tooltip: _isCurrentLocationBookmarked ? 'Remove Bookmark' : 'Bookmark',
+                icon: Icon(
+                  _isCurrentLocationBookmarked ? Icons.bookmark : Icons.bookmark_border,
+                  color: _isCurrentLocationBookmarked ? const Color(0xFF38BDF8) : _prefs.textColor,
+                  size: 20,
+                ),
+                onPressed: _toggleBookmark,
+              ),
+            if (!widget.api.isReadOnly)
+              IconButton(
+                tooltip: 'Add Note',
+                icon: const Icon(Icons.note_add_outlined, size: 20),
+                onPressed: () => _promptCreateAnnotation(),
+              ),
+            IconButton(
+              tooltip: 'Appearance',
+              icon: const Icon(Icons.text_fields, size: 20),
+              onPressed: () => showReaderAppearanceSheet(
+                context,
+                current: _prefs,
+                isPdf: isPdf,
+                onChanged: (next) => setState(() => _prefs = next),
+              ),
+            ),
+          ],
+          if (!widget.api.isReadOnly)
+            IconButton(
+              tooltip: 'Delete Book',
+              icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+              onPressed: () async {
+                final trashId = await widget.api.deleteBook(widget.bookId);
+                if (context.mounted) {
+                  Navigator.pop(context, {'trash_id': trashId, 'title': title});
+                }
+              },
+            ),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _error != null
+              ? _buildErrorState()
+              : Column(
+                  children: [
+                    if (_resumeBannerText != null)
+                      MaterialBanner(
+                        backgroundColor: const Color(0xFF141417),
+                        content: Text(_resumeBannerText!, style: const TextStyle(color: Colors.white, fontSize: 13)),
+                        actions: [
+                          TextButton(
+                            onPressed: () => setState(() => _resumeBannerText = null),
+                            child: const Text('Dismiss'),
+                          ),
+                          FilledButton(
+                            onPressed: () {
+                              final target = _resumeTargetPageOrChapter ?? 0;
+                              setState(() => _resumeBannerText = null);
+                              if (isPdf && pageCount > 0) {
+                                _goToPdfPage(target, pageCount);
+                              } else {
+                                _goToChapter(target);
+                              }
+                            },
+                            child: const Text('Resume'),
+                          ),
+                        ],
+                      ),
+                    Expanded(
+                      child: isPdf
+                          ? _buildPdfReader(pageCount)
+                          : _buildTextOrEpubReader(),
+                    ),
+                  ],
+                ),
+    );
+  }
+
+  Widget _buildErrorState() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const ListTile(title: Text('Sleep Timer', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700))),
-            for (final opt in [
-              ('Off', 0, false),
-              ('15 minutes', 15, false),
-              ('30 minutes', 30, false),
-              ('60 minutes', 60, false),
-              ('End of chapter', 0, true),
-            ])
-              ListTile(
-                title: Text(opt.$1, style: const TextStyle(color: Colors.white)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _sleepTimer?.cancel();
-                  _stopAtChapterEnd = opt.$3;
-                  setState(() => _sleepLabel = opt.$1);
-                  if (opt.$2 > 0) {
-                    _sleepTimer = Timer(Duration(minutes: opt.$2), () {
-                      if (widget.audio.isPlaying) widget.audio.togglePlay();
-                      if (mounted) setState(() => _sleepLabel = 'Off');
+            Icon(
+              _unavailableReason == 'drive_offline' ? Icons.usb_off : Icons.broken_image_outlined,
+              color: Colors.amber,
+              size: 48,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              _error ?? 'Unable to open book',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white70, fontSize: 14),
+            ),
+            if (_unavailableReason == 'file_missing' && _book != null && !widget.api.isReadOnly) ...[
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                icon: const Icon(Icons.link),
+                label: const Text('Relink Book File'),
+                onPressed: () async {
+                  final ok = await showRelinkBookDialog(context, api: widget.api, book: _book!);
+                  if (ok) {
+                    setState(() {
+                      _loading = true;
+                      _error = null;
+                      _unavailableReason = null;
                     });
+                    await _loadBook();
                   }
                 },
               ),
+            ],
           ],
         ),
       ),
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final b = _book;
-    if (b == null) {
-      return const Scaffold(
-        backgroundColor: Color(0xFF09090B),
-        body: Center(child: CircularProgressIndicator()),
+  Widget _buildTextOrEpubReader() {
+    final chapterData = _chapters.isNotEmpty ? _chapterCache[_currentChapter] : null;
+    final textContent = chapterData != null
+        ? ((chapterData['content'] as String?) ?? '')
+        : ((_content?['content'] as String?) ?? '');
+    final chapterTitle = chapterData != null
+        ? ((chapterData['title'] as String?) ?? 'Chapter ${_currentChapter + 1}')
+        : null;
+
+    return Column(
+      children: [
+        Expanded(
+          child: _loadingChapter
+              ? const Center(child: CircularProgressIndicator())
+              : SingleChildScrollView(
+                  controller: _textScrollCtrl,
+                  padding: EdgeInsets.symmetric(horizontal: _prefs.margin, vertical: 18),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (chapterTitle != null) ...[
+                        Text(
+                          chapterTitle,
+                          style: TextStyle(
+                            color: _prefs.textColor,
+                            fontFamily: _prefs.flutterFontFamily,
+                            fontSize: _prefs.fontSize + 4,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                      ],
+                      SelectableText(
+                        textContent,
+                        style: TextStyle(
+                          color: _prefs.textColor,
+                          fontFamily: _prefs.flutterFontFamily,
+                          fontSize: _prefs.fontSize,
+                          height: _prefs.lineHeight,
+                        ),
+                        contextMenuBuilder: widget.api.isReadOnly
+                            ? null
+                            : (ctx, editableState) {
+                                final items = editableState.contextMenuButtonItems;
+                                final sel = editableState.textEditingValue.selection;
+                                final selectedText = (sel.isValid && !sel.isCollapsed)
+                                    ? editableState.textEditingValue.text.substring(sel.start, sel.end).trim()
+                                    : '';
+                                if (selectedText.isNotEmpty) {
+                                  items.insert(
+                                    0,
+                                    ContextMenuButtonItem(
+                                      label: 'Highlight & Note',
+                                      onPressed: () {
+                                        ContextMenuController.removeAny();
+                                        _promptCreateAnnotation(prefilledText: selectedText);
+                                      },
+                                    ),
+                                  );
+                                }
+                                return AdaptiveTextSelectionToolbar.buttonItems(
+                                  anchors: editableState.contextMenuAnchors,
+                                  buttonItems: items,
+                                );
+                              },
+                      ),
+                    ],
+                  ),
+                ),
+        ),
+        if (_chapters.isNotEmpty)
+          Container(
+            color: _prefs.surfaceColor,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: SafeArea(
+              top: false,
+              child: Row(
+                children: [
+                  IconButton(
+                    icon: Icon(Icons.chevron_left, color: _prefs.textColor),
+                    onPressed: _currentChapter > 0 ? () => _goToChapter(_currentChapter - 1) : null,
+                  ),
+                  Expanded(
+                    child: Text(
+                      'Chapter ${_currentChapter + 1} of ${_chapters.length}',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: _prefs.textColor.withValues(alpha: 0.8), fontSize: 13),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.chevron_right, color: _prefs.textColor),
+                    onPressed: _currentChapter + 1 < _chapters.length ? () => _goToChapter(_currentChapter + 1) : null,
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildPdfReader(int pageCount) {
+    if (pageCount <= 0) {
+      return const Center(
+        child: Text(
+          'Unable to render PDF pages (PyMuPDF missing or empty PDF)',
+          style: TextStyle(color: Colors.white54),
+        ),
       );
     }
-    final status = (b['audiobook_status'] as String?) ?? 'none';
-    final chapters = (b['chapters'] as List<dynamic>?) ?? [];
-    final jobs = (b['jobs'] as List<dynamic>?) ?? [];
-    final latestJob = jobs.isNotEmpty ? Map<String, dynamic>.from(jobs.first as Map) : null;
-    final jobActive = status == 'queued' || status == 'converting';
-    final maxSec = widget.audio.duration.inSeconds > 0 ? widget.audio.duration.inSeconds.toDouble() : 1.0;
-    final curSec = widget.audio.position.inSeconds.toDouble().clamp(0.0, maxSec);
 
-    return Scaffold(
-      backgroundColor: const Color(0xFF09090B),
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        foregroundColor: Colors.white,
-        title: Text(b['title'] as String? ?? 'Book', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16)),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
-            onPressed: () async {
-              await widget.api.deleteBook(widget.bookId);
-              if (context.mounted) Navigator.pop(context);
-            },
-          ),
-        ],
-      ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 30),
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: CachedNetworkImage(
-                  imageUrl: widget.api.bookCoverUrl(widget.bookId),
-                  width: 100,
-                  height: 145,
-                  fit: BoxFit.cover,
-                  errorWidget: (_, _, _) => Container(width: 100, height: 145, color: const Color(0xFF18181B)),
+    Widget buildPdfPageImage(int idx) {
+      return InteractiveViewer(
+        minScale: 1.0,
+        maxScale: 4.0,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: AuthNetworkImage(
+                url: widget.api.bookPageUrl(widget.bookId, idx, scale: 1.6),
+                api: widget.api,
+                fit: BoxFit.contain,
+                placeholder: (_, _) => const Center(child: CircularProgressIndicator()),
+                errorWidget: (_, _, _) => const Center(
+                  child: Text('Failed to load page', style: TextStyle(color: Colors.redAccent)),
                 ),
               ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(b['title'] as String? ?? '', style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 4),
-                    Text((b['author'] as String?) ?? 'Unknown', style: const TextStyle(color: Colors.white70, fontSize: 13)),
-                    const SizedBox(height: 8),
-                    Text('${(b['format'] ?? '').toString().toUpperCase()} • ${chapters.length} chapter(s) • $status', style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11, fontWeight: FontWeight.w600)),
-                  ],
-                ),
-              ),
-            ],
+            ),
           ),
-          const SizedBox(height: 16),
-          // Converter panel
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        Expanded(
+          child: _prefs.pdfContinuous
+              ? NotificationListener<ScrollNotification>(
+                  onNotification: (notif) {
+                    if (notif is ScrollUpdateNotification && _pdfContinuousCtrl.hasClients) {
+                      final itemH = MediaQuery.sizeOf(context).height * 0.72;
+                      final approxPage = (_pdfContinuousCtrl.offset / itemH).round().clamp(0, pageCount - 1);
+                      if (approxPage != _currentPage) {
+                        setState(() => _currentPage = approxPage);
+                        _prefetchPdfPages(approxPage, pageCount);
+                        unawaited(_saveCurrentProgress());
+                      }
+                    }
+                    return false;
+                  },
+                  child: ListView.builder(
+                    controller: _pdfContinuousCtrl,
+                    itemCount: pageCount,
+                    itemBuilder: (_, idx) => SizedBox(
+                      height: MediaQuery.sizeOf(context).height * 0.72,
+                      child: buildPdfPageImage(idx),
+                    ),
+                  ),
+                )
+              : PageView.builder(
+                  controller: _pageCtrl,
+                  itemCount: pageCount,
+                  onPageChanged: (idx) {
+                    setState(() => _currentPage = idx);
+                    _prefetchPdfPages(idx, pageCount);
+                    unawaited(_saveCurrentProgress());
+                  },
+                  itemBuilder: (_, idx) => buildPdfPageImage(idx),
+                ),
+        ),
+        if (_showThumbStrip)
           Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(color: const Color(0xFF141417), borderRadius: BorderRadius.circular(16)),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Generate Audiobook (Kokoro-82M)', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 13)),
-                const SizedBox(height: 10),
-                if (widget.voices.isNotEmpty)
-                  DropdownButtonFormField<String>(
-                    initialValue: widget.voices.any((v) => v['id'] == _voice) ? _voice : widget.voices.first['id'] as String,
-                    dropdownColor: const Color(0xFF18181B),
-                    style: const TextStyle(color: Colors.white, fontSize: 13),
-                    decoration: InputDecoration(
-                      labelText: 'Voice',
-                      labelStyle: const TextStyle(color: Colors.white60, fontSize: 12),
-                      filled: true,
-                      fillColor: const Color(0xFF09090B),
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide.none),
-                    ),
-                    items: widget.voices.map((v) {
-                      return DropdownMenuItem<String>(value: v['id'] as String, child: Text(v['label'] as String));
-                    }).toList(),
-                    onChanged: (v) => setState(() => _voice = v ?? _voice),
-                  ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Text('Speed ${_speed.toStringAsFixed(2)}x', style: const TextStyle(color: Colors.white70, fontSize: 12)),
-                    Expanded(
-                      child: Slider(
-                        value: _speed,
-                        min: 0.8,
-                        max: 1.5,
-                        divisions: 14,
-                        onChanged: (v) => setState(() => _speed = v),
+            height: 108,
+            color: _prefs.surfaceColor,
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              itemCount: pageCount,
+              itemBuilder: (_, idx) {
+                final selected = idx == _currentPage;
+                return GestureDetector(
+                  onTap: () => _goToPdfPage(idx, pageCount),
+                  child: Container(
+                    width: 66,
+                    margin: const EdgeInsets.only(right: 8),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: selected ? const Color(0xFF38BDF8) : Colors.white24,
+                        width: selected ? 2 : 1,
                       ),
                     ),
-                  ],
-                ),
-                Row(
-                  children: [
-                    Expanded(
-                      child: FilledButton.icon(
-                        onPressed: jobActive
-                            ? null
-                            : () async {
-                                await widget.api.convertBook(widget.bookId, _voice, _speed);
-                                await _loadDetail();
-                                _startPolling();
-                              },
-                        icon: const Icon(Icons.record_voice_over, size: 18),
-                        label: Text(status == 'ready' ? 'Re-convert' : 'Generate Audiobook'),
-                      ),
-                    ),
-                    if (jobActive && latestJob != null) ...[
-                      const SizedBox(width: 8),
-                      TextButton(
-                        onPressed: () async {
-                          await widget.api.cancelBookJob(latestJob['job_id'] as String);
-                          await _loadDetail();
-                        },
-                        child: const Text('Cancel', style: TextStyle(color: Colors.redAccent)),
-                      ),
-                    ],
-                  ],
-                ),
-                if (latestJob != null) ...[
-                  const SizedBox(height: 10),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '${latestJob['current_chapter'] ?? ''}${latestJob['eta'] != null && (latestJob['eta'] as String).isNotEmpty ? ' • ETA ${latestJob['eta']}' : ''}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(color: Colors.white70, fontSize: 11),
+                    clipBehavior: Clip.antiAlias,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        AuthNetworkImage(
+                          url: widget.api.bookPageThumbUrl(widget.bookId, idx),
+                          api: widget.api,
+                          fit: BoxFit.cover,
+                          errorWidget: (_, _, _) => Container(
+                            color: const Color(0xFF1E1E24),
+                            child: Center(
+                              child: Text('${idx + 1}', style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                            ),
+                          ),
                         ),
-                      ),
-                      Text('${((latestJob['progress_percent'] as num?) ?? 0).round()}%', style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11, fontWeight: FontWeight.w700)),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  LinearProgressIndicator(value: (((latestJob['progress_percent'] as num?) ?? 0) / 100.0).clamp(0.0, 1.0)),
-                  TextButton(
-                    onPressed: () => setState(() => _showLogs = !_showLogs),
-                    child: Text(_showLogs ? 'Hide Log' : 'Show Log', style: const TextStyle(fontSize: 11)),
-                  ),
-                  if (_showLogs)
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(color: Colors.black, borderRadius: BorderRadius.circular(8)),
-                      child: Text(
-                        ((latestJob['log_tail'] as List<dynamic>?) ?? []).join('\n'),
-                        style: const TextStyle(color: Colors.white70, fontSize: 10, fontFamily: 'monospace'),
-                      ),
+                        Positioned(
+                          right: 4,
+                          bottom: 3,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.72),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              '${idx + 1}',
+                              style: const TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                ],
+                  ),
+                );
+              },
+            ),
+          ),
+        Container(
+          color: _prefs.surfaceColor,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: SafeArea(
+            top: false,
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: 'Page Thumbnails',
+                  icon: Icon(
+                    Icons.view_carousel_outlined,
+                    color: _showThumbStrip ? const Color(0xFF38BDF8) : _prefs.textColor,
+                  ),
+                  onPressed: () => setState(() => _showThumbStrip = !_showThumbStrip),
+                ),
+                IconButton(
+                  icon: Icon(Icons.chevron_left, color: _prefs.textColor),
+                  onPressed: _currentPage > 0 ? () => _goToPdfPage(_currentPage - 1, pageCount) : null,
+                ),
+                Expanded(
+                  child: Slider(
+                    value: (_currentPage + 1).toDouble().clamp(1.0, pageCount.toDouble()),
+                    min: 1,
+                    max: pageCount.toDouble(),
+                    onChanged: (v) {
+                      final target = (v.round() - 1).clamp(0, pageCount - 1);
+                      _goToPdfPage(target, pageCount);
+                    },
+                  ),
+                ),
+                IconButton(
+                  icon: Icon(Icons.chevron_right, color: _prefs.textColor),
+                  onPressed: _currentPage + 1 < pageCount ? () => _goToPdfPage(_currentPage + 1, pageCount) : null,
+                ),
               ],
             ),
           ),
-          const SizedBox(height: 14),
-          // Audiobook Player controls
-          if (status == 'ready' || chapters.any((c) => c['status'] == 'ready'))
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(color: const Color(0xFF141417), borderRadius: BorderRadius.circular(16)),
-              child: Column(
-                children: [
-                  Slider(
-                    value: curSec,
-                    max: maxSec,
-                    onChanged: (v) => widget.audio.seek(Duration(seconds: v.round())),
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceAround,
-                    children: [
-                      TextButton(
-                        onPressed: () => widget.audio.seekBy(-15),
-                        child: const Text('-15s', style: TextStyle(color: Colors.white)),
-                      ),
-                      IconButton(
-                        icon: Icon(widget.audio.isPlaying ? Icons.pause_circle_filled : Icons.play_circle_filled, size: 52, color: Colors.white),
-                        onPressed: () {
-                          if (widget.audio.currentTrack?['album'] != b['title']) {
-                            _playChapter(
-                              _activeChapterIdx,
-                              startPosition: Duration(seconds: ((b['resume_position_seconds'] as num?) ?? 0).round()),
-                            );
-                          } else {
-                            widget.audio.togglePlay();
-                          }
-                        },
-                      ),
-                      TextButton(
-                        onPressed: () => widget.audio.seekBy(30),
-                        child: const Text('+30s', style: TextStyle(color: Colors.white)),
-                      ),
-                    ],
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      PopupMenuButton<double>(
-                        onSelected: (s) => widget.audio.setPlaybackSpeed(s),
-                        itemBuilder: (_) => const [0.8, 1.0, 1.25, 1.5, 1.75, 2.0]
-                            .map((s) => PopupMenuItem(value: s, child: Text('${s}x')))
-                            .toList(),
-                        child: Chip(label: Text('${widget.audio.speed}x')),
-                      ),
-                      ActionChip(
-                        avatar: const Icon(Icons.bedtime_outlined, size: 16),
-                        label: Text('Sleep: $_sleepLabel'),
-                        onPressed: _pickSleepTimer,
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          const SizedBox(height: 16),
-          const Text('CHAPTERS', style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 8),
-          ...chapters.map((c) {
-            final cm = c as Map<String, dynamic>;
-            final idx = cm['chapter_index'] as int;
-            final ready = cm['status'] == 'ready';
-            return ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 10),
-              selected: idx == _activeChapterIdx,
-              selectedTileColor: const Color(0xFF38BDF8).withValues(alpha: 0.14),
-              leading: Icon(ready ? Icons.play_arrow_rounded : Icons.hourglass_empty, color: ready ? const Color(0xFF4ADE80) : Colors.white38),
-              title: Text(cm['title'] as String? ?? 'Chapter ${idx + 1}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontSize: 13)),
-              trailing: Text(cm['status'] as String? ?? 'pending', style: TextStyle(color: ready ? const Color(0xFF4ADE80) : Colors.white54, fontSize: 11)),
-              onTap: ready ? () => _playChapter(idx) : null,
-            );
-          }),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }

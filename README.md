@@ -1,46 +1,50 @@
 # Node Cloud — Personal Offline Media & File Server
 
-An offline-first personal cloud server powered by **FastAPI + Uvicorn + SQLite** for Windows/PC and a **Flutter** client for Android and Web. Built to turn a laptop and external HDDs into a private, hotspot-friendly hub for files, photos, music, videos, audiobooks, and notes.
+An offline-first personal cloud server powered by **FastAPI + Uvicorn + SQLite** for Windows/PC and a **Flutter** client for Android and Web. Built to turn a laptop and external HDDs into a private, hotspot-friendly hub for files, photos, music, videos, e-books, and notes.
+
+> [!IMPORTANT]
+> **Trusted Network / Plain HTTP Notice:** By default the server binds to `0.0.0.0:8000` over plain HTTP for zero-config mobile hotspot and private home LAN streaming. Do **not** expose port `8000` directly to public Wi-Fi or the open internet without TLS: restrict `host` in `data/user/config.json` to your private LAN/hotspot interface IP, keep your Windows Firewall profile on **Private**, or front it with a **Tailscale** / HTTPS reverse proxy (Caddy/Nginx) for remote access.
 
 ---
 
 ## Features
 
-- **Multi-Drive Storage Management (`E:/`, `F:/`, local folders):** Live free/used capacity per drive, offline drive detection, folder browsing, upload progress tracking, rename, move, download, and delete.
-- **Immich-Style Photo & Video Gallery:** Date-grouped timeline, SHA-256 duplicate prevention, EXIF timestamp & GPS extraction, SSD-cached 400px WebP thumbnails, and mobile camera-roll sync.
+- **Multi-Drive Storage Management (`E:/`, `F:/`, local folders):** Live free/used capacity per drive, offline drive detection, folder browsing, upload overwrite conflict checks (`409 Conflict`), atomic move/rename DB re-indexing, and a **30-day Recycle Bin** (`.nodecloud_trash`) with one-click restore.
+- **Immich-Style Photo & Video Gallery:** Date-grouped timeline, SHA-256 duplicate prevention, exact-hash duplicate review (`/api/duplicates`), EXIF timestamp & GPS extraction, SSD-cached 400px WebP thumbnails, and mobile camera-roll sync.
 - **YouTube Music-Style Audio/Video Player:** `mutagen` metadata & album art caching, `.lrc`/`.srt`/embedded lyrics, playlists, listening analytics (`Today` / `7 Days` / `All Time`), Songs on Repeat, and redundant SSD/HDD play-log backup.
 - **Jellyfin/Netflix-Style Video Streaming:** HTTP `206 Partial Content` Byte-Range seeking, `ffprobe` metadata, `ffmpeg` thumbnails & optional live remux/transcode (`?transcode=1`), `.srt` → `.vtt` subtitles, and resume timestamps.
 - **Built-in YouTube / YT Music Downloader:** `yt-dlp` + `ffmpeg` + `deno`/`node` background queue, `.m4a` extraction, `+faststart` MP4 merging, automatic unavailable-track recovery, and leftover temp-file cleanup.
-- **Audiblez Audiobook Generator (`Kokoro-82M`):** Converts `.epub`, `.pdf`, `.docx`, `.pptx`, `.md`, `.py`, and `.txt` into chapterized audiobooks with background CPU-safe conversion and playback resume.
+- **Books & Reading Library (`.pdf`, `.epub`, `.txt`, `.md`):** Incremental chapter loading, PyMuPDF PDF page rendering + Table of Contents + page thumbnails, bookmarks, color-coded highlights/annotations, reading analytics, missing-book relinking, and cross-device reading progress sync.
 - **Obsidian-Style Documents Vault:** Organize folders and read/edit `.md`, `.txt`, `.py`, `.pdf` (page-rendered via PyMuPDF), `.docx`, and `.pptx` directly inside the app.
-- **Android Native Media Controls & LAN Auto-Discovery:** `audio_service` `BaseAudioHandler` lock-screen controls + automatic `/24` hotspot subnet discovery.
+- **PC Admin Dashboard (`127.0.0.1:8000/admin`) & QR Pairing:** Localhost-only drive picker, live rescan without restarting, offline SVG QR pairing, and per-device token revocation.
 
 ---
 
 ## Tech Stack
 
-- **Backend:** Python 3.12, FastAPI, Uvicorn, SQLite (`media.db`), Mutagen, Pillow / pillow-heif, PyMuPDF, EbookLib, BeautifulSoup4, Audiblez
-- **External CLI Tools:** `ffmpeg` / `ffprobe`, `yt-dlp`, `deno` or `node`, `eSpeak NG`
-- **Mobile & Web UI:** Flutter (`http`, `shared_preferences`, `file_picker`, `just_audio`, `audio_service`, `media_kit`, `cached_network_image`, `permission_handler`, `flutter_local_notifications`)
+- **Backend:** Python 3.12, FastAPI, Uvicorn, SQLite (`data/user/media.db`), Mutagen, Pillow / pillow-heif, PyMuPDF, `qrcode`
+- **External CLI Tools:** `ffmpeg` / `ffprobe`, `yt-dlp`, `deno` or `node`
+- **Mobile & Web UI:** Flutter (`http`, `flutter_secure_storage`, `mobile_scanner`, `shared_preferences`, `file_picker`, `just_audio`, `audio_service`, `media_kit`, `cached_network_image`, `permission_handler`, `flutter_local_notifications`)
 
 ---
 
 ## Setup Instructions
 
-### 1. Configure Drives (`config.json`)
-Copy `config.example.json` to `config.json` and edit your storage paths:
+### 1. Configure Drives (`data/user/config.json`)
+Copy `config.example.json` to `data/user/config.json` and edit your storage paths (or add folders visually in the PC Admin Dashboard):
 
 ```powershell
-Copy-Item config.example.json config.json
+New-Item -ItemType Directory -Force data\user | Out-Null
+Copy-Item config.example.json data\user\config.json
 ```
 
-Example `config.json`:
+Example `data/user/config.json`:
 ```json
 {
   "host": "0.0.0.0",
   "port": 8000,
   "drives": {
-    "Storage_Main": "./storage",
+    "Storage_Main": "./data/storage",
     "HDD_1": "E:/",
     "HDD_2": "F:/"
   },
@@ -48,11 +52,12 @@ Example `config.json`:
     "$recycle.bin",
     "system volume information",
     "node_modules",
-    "build"
+    "build",
+    ".nodecloud_trash"
   ]
 }
 ```
-> If `config.json` is omitted, the server falls back to `./storage` on port `8000`.
+> If `data/user/config.json` is omitted, the server falls back to `./data/storage` on port `8000`.
 
 ### 2. Install Python Dependencies & System Tools (Windows 11)
 ```powershell
@@ -60,21 +65,34 @@ pip install -r requirements.txt
 winget install Gyan.FFmpeg
 winget install yt-dlp.yt-dlp
 winget install DenoLand.Deno
-winget install eSpeak-NG.eSpeak-NG
 ```
 
-### 3. Run the Server
+### 3. Run the Server & Pair Your Phone
 ```powershell
 python main.py
 ```
-- **Local Web UI:** Open `http://localhost:8000`
-- **Allow Port 8000 through Windows Firewall (Admin PowerShell):**
+
+#### System Tray (Windows)
+For a silent background icon in the Windows 11 notification area (no console window, built with zero extra third-party dependencies using Python's built-in `ctypes` + `winreg` so the project remains MIT-compatible):
+- Double-click [Start_Node_Cloud_Tray.bat](Start_Node_Cloud_Tray.bat) (or run `pythonw tray.py`).
+- **Left-click** the tray icon to open `http://127.0.0.1:8000/admin`.
+- **Right-click** the tray icon to **Disconnect Server / Connect Server**, **Restart Server**, **Copy Server URL**, **Open Data Folder**, toggle **Start with Windows**, or **Quit Node Cloud**.
+- **Pinning the Icon (Windows 11):** Open **Settings -> Personalization -> Taskbar -> Other system tray icons** (or drag the icon out of the `^` overflow flyout) and enable **Node Cloud** so status dots (green = running, gray = disconnected, amber = starting/error) stay visible.
+- **Avoid Duplicate Instances:** If you previously registered the `LocalMediaServer` Scheduled Task, disable or remove it before enabling **Start with Windows** so two instances do not compete for port `8000`:
   ```powershell
-  New-NetFirewallRule -DisplayName "Node Cloud Port 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow -Profile Any
+  Disable-ScheduledTask -TaskName "LocalMediaServer"
+  ```
+- **PC Admin Dashboard (Localhost Only):** Double-click `Open_Admin_UI.bat` or open `http://127.0.0.1:8000/admin` on the host PC to:
+  - Manage drives/folders with native folder browse and live rescan.
+  - Select your laptop's active hotspot/LAN IP and generate a **Device Pairing QR Code** (per-device revocable token).
+  - Revoke lost devices individually or rotate all tokens at once.
+- **Allow Port 8000 on Private Networks Only (Admin PowerShell):**
+  ```powershell
+  New-NetFirewallRule -DisplayName "Node Cloud Port 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow -Profile Private
   ```
 - **Optional Auto-Start on Boot (Windows Task Scheduler):**
   ```powershell
-  $Action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$(Get-Location)\start_server.vbs`""
+  $Action = New-ScheduledTaskAction -Execute "pythonw.exe" -Argument "`"$(Get-Location)\tray.py`"" -WorkingDirectory "$(Get-Location)"
   $Trigger = New-ScheduledTaskTrigger -AtLogOn
   $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
   Register-ScheduledTask -TaskName "LocalMediaServer" -Action $Action -Trigger $Trigger -Settings $Settings -RunLevel Highest
@@ -94,12 +112,18 @@ Output APK: `mobile_app/build/app/outputs/flutter-apk/app-release.apk`.
 
 ## Security & Authentication
 
-- **API Token Auth (Enabled by Default):**
-  - On first launch, `main.py` checks `SERVER_API_TOKEN` (env var) or `server_secret.json`. If neither exists, it generates a 32-byte URL-safe token (`secrets.token_urlsafe(32)`) and writes it to `server_secret.json` (gitignored).
-  - Every `/api/*` endpoint (except lightweight `GET /api/ping`) requires the token via `X-API-Key`, `Authorization: Bearer <token>`, or `?token=<token>` (for streaming/image URLs).
-  - Copy the token from `server_secret.json` into **Settings → Server & API Token** in the Android or Web client.
-- **Path Confinement:** File browse, upload, rename, move, stream, and delete routes resolve paths with `Path.resolve()` and enforce `is_relative_to(drive_root)` to prevent directory traversal.
-- **Trusted LAN Mode:** Designed for local Wi-Fi / mobile hotspot networks (plain HTTP). If you want to disable token auth on a private LAN, set `SERVER_DISABLE_AUTH=1` in your environment before launching `main.py` (not recommended on shared networks).
+- **Hashed Secret Store & Per-Device Tokens (`data/user/server_secret.json` + `authorized_devices`):**
+  - On startup, `backend/core/auth.py` stores only SHA-256 token hashes (`primary_token_hash` and `authorized_devices.token_hash`) alongside an HMAC `signing_secret` in `data/user/server_secret.json` (never stored in plaintext).
+  - Pair each phone via `http://127.0.0.1:8000/admin` (**Scan Pairing QR** in the Node Cloud app) so each client gets its own revocable token stored in Android Keystore via `flutter_secure_storage`.
+- **Header Auth & Short-Lived Signed URLs:**
+  - All `/api/*` endpoints (except `GET /api/ping`) require `X-API-Key` / `Authorization: Bearer <token>` headers, or a short-lived path-scoped HMAC signature (`?exp=<unix_ts>&sig=<hmac>`) minted via `POST /api/auth/sign`.
+  - Raw `?token=<key>` query-parameter authentication is completely disabled, and logging filters redact auth headers, `token=`, and `sig=` values across Python and Uvicorn logs.
+- **Localhost-Only Admin Access:**
+  - `GET /admin` and `/api/admin/*` strictly accept connections only from `127.0.0.1` / `::1` and return `403 Forbidden` to any remote IP.
+- **Path Confinement:**
+  - File browse, upload, rename, move, stream, and trash routes resolve paths with `Path.resolve()` and enforce `is_relative_to(drive_root)`.
+- **Disable Auth on Private LAN (Optional):**
+  - Set `SERVER_DISABLE_AUTH=1` before starting `main.py` to run unauthenticated on a trusted private network (not recommended on shared networks).
 
 ---
 

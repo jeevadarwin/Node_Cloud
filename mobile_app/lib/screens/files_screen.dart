@@ -3,6 +3,7 @@ import '../core/app_theme.dart';
 import '../core/models.dart';
 import '../services/api_client.dart';
 import '../widgets/dialogs.dart';
+import 'trash_screen.dart';
 
 class FilesScreen extends StatelessWidget {
   final CloudApiClient api;
@@ -15,6 +16,7 @@ class FilesScreen extends StatelessWidget {
   final Set<String> selectedFilePaths;
   final Color mutedBg;
   final Color mutedFg;
+  final VoidCallback? onBack;
   final Future<void> Function() onRefresh;
   final ValueChanged<String> onOpenFolder;
   final ValueChanged<Map<String, dynamic>> onPlayAudio;
@@ -30,6 +32,9 @@ class FilesScreen extends StatelessWidget {
   final VoidCallback onAddPdfs;
   final VoidCallback onUploadFiles;
   final Future<void> Function() onAfterDeleteItem;
+  final bool hasMoreFiles;
+  final bool loadingMoreFiles;
+  final VoidCallback? onLoadMoreFiles;
 
   const FilesScreen({
     super.key,
@@ -43,6 +48,7 @@ class FilesScreen extends StatelessWidget {
     required this.selectedFilePaths,
     required this.mutedBg,
     required this.mutedFg,
+    this.onBack,
     required this.onRefresh,
     required this.onOpenFolder,
     required this.onPlayAudio,
@@ -58,6 +64,9 @@ class FilesScreen extends StatelessWidget {
     required this.onAddPdfs,
     required this.onUploadFiles,
     required this.onAfterDeleteItem,
+    this.hasMoreFiles = false,
+    this.loadingMoreFiles = false,
+    this.onLoadMoreFiles,
   });
 
   @override
@@ -80,16 +89,25 @@ class FilesScreen extends StatelessWidget {
                       onPressed: onCancelSelection,
                       child: const Text('Cancel'),
                     ),
-                    FilledButton.icon(
-                      style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
-                      onPressed: selectedFilePaths.isEmpty ? null : onDeleteSelected,
-                      icon: const Icon(Icons.delete_outline, size: 16),
-                      label: const Text('Delete'),
-                    ),
+                    if (!api.isReadOnly)
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
+                        onPressed: selectedFilePaths.isEmpty ? null : onDeleteSelected,
+                        icon: const Icon(Icons.delete_outline, size: 16),
+                        label: const Text('Delete'),
+                      ),
                   ],
                 )
               : Row(
                   children: [
+                    if (onBack != null)
+                      IconButton(
+                        icon: const Icon(Icons.arrow_back),
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(),
+                        onPressed: onBack,
+                      ),
+                    if (onBack != null) const SizedBox(width: 10),
                     Expanded(
                       child: Text(
                         '${currentDrive ?? ""}/$currentPath',
@@ -97,53 +115,66 @@ class FilesScreen extends StatelessWidget {
                         style: TextStyle(fontSize: 13, color: mutedFg),
                       ),
                     ),
-                    if (files.isNotEmpty)
+                    if (files.isNotEmpty && !api.isReadOnly)
                       TextButton(
                         onPressed: onEnterSelection,
                         child: const Text('Select'),
                       ),
-                    TextButton.icon(
-                      onPressed: () {
-                        showModalBottomSheet(
-                          context: context,
-                          builder: (ctx) => SafeArea(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                ListTile(
-                                  leading: const Icon(Icons.document_scanner_outlined),
-                                  title: const Text('Scan Phone for PDFs'),
-                                  subtitle: const Text('Scans Download & Documents into PDFs/'),
-                                  onTap: () {
-                                    Navigator.pop(ctx);
-                                    onScanPdfs();
-                                  },
-                                ),
-                                ListTile(
-                                  leading: const Icon(Icons.picture_as_pdf_outlined),
-                                  title: const Text('Add PDF Manually'),
-                                  onTap: () {
-                                    Navigator.pop(ctx);
-                                    onAddPdfs();
-                                  },
-                                ),
-                              ],
+                    if (!api.isReadOnly) ...[
+                      IconButton(
+                        tooltip: 'Recycle Bin',
+                        icon: const Icon(Icons.delete_outline, size: 20),
+                        onPressed: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => TrashScreen(api: api, onChanged: onRefresh),
                             ),
-                          ),
-                        );
-                      },
-                      icon: const Icon(Icons.picture_as_pdf_outlined, size: 18),
-                      label: const Text('PDFs'),
-                    ),
-                    TextButton.icon(
-                      onPressed: () => _createFolderDialog(context),
-                      icon: const Icon(Icons.create_new_folder_outlined, size: 18),
-                      label: const Text('Folder'),
-                    ),
-                    FilledButton(
-                      onPressed: onUploadFiles,
-                      child: const Text('Upload'),
-                    ),
+                          );
+                        },
+                      ),
+                      TextButton.icon(
+                        onPressed: () {
+                          showModalBottomSheet(
+                            context: context,
+                            builder: (ctx) => SafeArea(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  ListTile(
+                                    leading: const Icon(Icons.document_scanner_outlined),
+                                    title: const Text('Scan Phone for PDFs'),
+                                    subtitle: const Text('Scans Download & Documents into PDFs/'),
+                                    onTap: () {
+                                      Navigator.pop(ctx);
+                                      onScanPdfs();
+                                    },
+                                  ),
+                                  ListTile(
+                                    leading: const Icon(Icons.picture_as_pdf_outlined),
+                                    title: const Text('Add PDF Manually'),
+                                    onTap: () {
+                                      Navigator.pop(ctx);
+                                      onAddPdfs();
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.picture_as_pdf_outlined, size: 18),
+                        label: const Text('PDFs'),
+                      ),
+                      TextButton.icon(
+                        onPressed: () => _createFolderDialog(context),
+                        icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+                        label: const Text('Folder'),
+                      ),
+                      FilledButton(
+                        onPressed: onUploadFiles,
+                        child: const Text('Upload'),
+                      ),
+                    ],
                   ],
                 ),
         ),
@@ -184,8 +215,22 @@ class FilesScreen extends StatelessWidget {
                         )
                       : ListView.builder(
                           padding: const EdgeInsets.fromLTRB(14, 4, 14, 24),
-                          itemCount: files.length,
+                          itemCount: files.length + (hasMoreFiles ? 1 : 0),
                           itemBuilder: (_, idx) {
+                            if (idx >= files.length) {
+                              return Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 12),
+                                child: Center(
+                                  child: loadingMoreFiles
+                                      ? const CircularProgressIndicator()
+                                      : OutlinedButton.icon(
+                                          onPressed: onLoadMoreFiles,
+                                          icon: const Icon(Icons.expand_more),
+                                          label: const Text('Load more'),
+                                        ),
+                                ),
+                              );
+                            }
                             final item = files[idx] as Map<String, dynamic>;
                             final type = item['type'] as String;
                             final relPath = item['relative_path'] as String;
@@ -274,29 +319,30 @@ class FilesScreen extends StatelessWidget {
         animation: anim,
         title: item['name'] as String,
         options: [
-          FamOption(
-            label: 'Rename',
-            icon: Icons.edit_outlined,
-            onTap: () async {
-              Navigator.pop(ctx);
-              final ctrl = TextEditingController(text: item['name'] as String);
-              final ok = await showDialog<bool>(
-                context: context,
-                builder: (d) => AlertDialog(
-                  title: const Text('Rename'),
-                  content: TextField(controller: ctrl, autofocus: true),
-                  actions: [
-                    TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Cancel')),
-                    FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('Rename')),
-                  ],
-                ),
-              );
-              if (ok == true && ctrl.text.trim().isNotEmpty) {
-                await api.renameItem(currentDrive!, item['relative_path'] as String, ctrl.text.trim());
-                await onRefresh();
-              }
-            },
-          ),
+          if (!api.isReadOnly)
+            FamOption(
+              label: 'Rename',
+              icon: Icons.edit_outlined,
+              onTap: () async {
+                Navigator.pop(ctx);
+                final ctrl = TextEditingController(text: item['name'] as String);
+                final ok = await showDialog<bool>(
+                  context: context,
+                  builder: (d) => AlertDialog(
+                    title: const Text('Rename'),
+                    content: TextField(controller: ctrl, autofocus: true),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Cancel')),
+                      FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('Rename')),
+                    ],
+                  ),
+                );
+                if (ok == true && ctrl.text.trim().isNotEmpty) {
+                  await api.renameItem(currentDrive!, item['relative_path'] as String, ctrl.text.trim());
+                  await onRefresh();
+                }
+              },
+            ),
           FamOption(
             label: 'Properties',
             icon: Icons.info_outline,
@@ -319,28 +365,40 @@ class FilesScreen extends StatelessWidget {
               );
             },
           ),
-          FamOption(
-            label: 'Cut',
-            icon: Icons.content_cut,
-            onTap: () {
-              Navigator.pop(ctx);
-              onSetClipboard({
-                'drive': currentDrive!,
-                'path': item['relative_path'] as String,
-                'name': item['name'] as String,
-              });
-            },
-          ),
-          FamOption(
-            label: 'Delete',
-            icon: Icons.delete_outline,
-            isDanger: true,
-            onTap: () async {
-              Navigator.pop(ctx);
-              await api.deleteItem(currentDrive!, item['relative_path'] as String);
-              await onAfterDeleteItem();
-            },
-          ),
+          if (!api.isReadOnly) ...[
+            FamOption(
+              label: 'Cut',
+              icon: Icons.content_cut,
+              onTap: () {
+                Navigator.pop(ctx);
+                onSetClipboard({
+                  'drive': currentDrive!,
+                  'path': item['relative_path'] as String,
+                  'name': item['name'] as String,
+                });
+              },
+            ),
+            FamOption(
+              label: 'Delete',
+              icon: Icons.delete_outline,
+              isDanger: true,
+              onTap: () async {
+                Navigator.pop(ctx);
+                final name = item['name'] as String;
+                final trashId = await api.deleteItem(currentDrive!, item['relative_path'] as String);
+                await onAfterDeleteItem();
+                if (context.mounted) {
+                  showUndoTrashSnackBar(
+                    context,
+                    api: api,
+                    trashId: trashId,
+                    label: name,
+                    onRestored: onAfterDeleteItem,
+                  );
+                }
+              },
+            ),
+          ],
         ],
       ),
     );
