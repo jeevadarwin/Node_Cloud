@@ -46,6 +46,7 @@ class LocalTlsProxy {
     _nonce = base64UrlEncode(bytes).replaceAll('=', '');
 
     _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    _server!.idleTimeout = const Duration(seconds: 45);
     _server!.listen(_handleRequest, onError: (_) {});
   }
 
@@ -116,6 +117,7 @@ class LocalTlsProxy {
     Uri targetUri,
   ) async {
     final upstreamReq = http.Request(req.method, targetUri);
+    upstreamReq.headers[HttpHeaders.connectionHeader] = 'keep-alive';
     for (final h in const [HttpHeaders.rangeHeader, HttpHeaders.ifRangeHeader]) {
       final v = req.headers.value(h);
       if (v != null && v.isNotEmpty) {

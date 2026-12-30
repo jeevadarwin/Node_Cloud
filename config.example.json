@@ -1,7 +1,8 @@
 {
   "host": "0.0.0.0",
   "network_mode": "trusted_lan",
-  "tls_enabled": false,
+  "tls_enabled": true,
+  "mtls_enabled": false,
   "port": 8000,
   "max_concurrent_transcodes": 1,
   "transcode_idle_timeout_sec": 90,

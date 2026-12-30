@@ -401,7 +401,9 @@ class _HomeScreenState extends State<HomeScreen> {
                           dotColor = const Color(0xFF22C55E);
                         case RouteMode.online:
                           final ms = em.lastLatencyMs;
-                          label = ms != null ? 'Online · ${ms}ms' : 'Online';
+                          label = em.tailcatLocalPort != null
+                              ? (ms != null ? 'Tailcat · ${ms}ms' : 'Tailcat')
+                              : (ms != null ? 'Online · ${ms}ms' : 'Online');
                           dotColor = const Color(0xFF06B6D4);
                         case RouteMode.offline:
                           label = 'Offline';

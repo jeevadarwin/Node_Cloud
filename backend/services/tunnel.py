@@ -1,4 +1,5 @@
 import atexit
+import json
 import logging
 import os
 import re
@@ -20,6 +21,8 @@ from backend.core.auth import (
     get_server_identity,
     has_cloudflared_token,
     redact_secret_text,
+    get_tailcat_identity,
+    set_tailcat_identity,
 )
 
 _SHELL_META_RE = re.compile(r'[;|&$`<>!\r\n"\']')
@@ -102,11 +105,12 @@ def resolve_tunnel_binary(provider: str, configured_path: str = "") -> tuple[Opt
             return None, f"Invalid or missing binary_path: {redact_secret_text(explicit)}"
         return validated, ""
 
-    exe_names = (
-        ["cloudflared.exe", "cloudflared"]
-        if clean_prov == "cloudflared"
-        else ["rathole.exe", "rathole"]
-    )
+    if clean_prov == "tailcat":
+        exe_names = ["tailcat-sidecar.exe", "tailcat-sidecar"]
+    elif clean_prov == "cloudflared":
+        exe_names = ["cloudflared.exe", "cloudflared"]
+    else:
+        exe_names = ["rathole.exe", "rathole"]
     for name in exe_names:
         in_bin = cfg_mod.BIN_DIR / name
         if in_bin.is_file():
@@ -193,6 +197,9 @@ class TunnelManager:
         self._started_at: Optional[float] = None
         self._consecutive_failures = 0
         self._logger = _get_tunnel_logger()
+        self._tailcat_address = ""
+        self._tailcat_path = "offline"
+        self._tailcat_ready_queue = None
 
     def resolve_binary(self, provider: str = "cloudflared", configured_path: str = "") -> tuple[Optional[Path], str]:
         return resolve_tunnel_binary(provider, configured_path)
@@ -218,7 +225,9 @@ class TunnelManager:
             binary_found = (
                 True if provider in {"none", "custom"} else (resolved_bin is not None)
             )
-            active_url = self._quick_tunnel_url or cfg_mod.REMOTE_URL
+            # The configured route is user-owned and stable. Quick Tunnel URLs
+            # are temporary and must only be used when no route was configured.
+            active_url = cfg_mod.PERSISTED_REMOTE_URL or self._quick_tunnel_url or cfg_mod.REMOTE_URL
             if installing:
                 state_str = "installing"
             elif running and (active_url or provider != "cloudflared" or has_cloudflared_token()):
@@ -239,6 +248,7 @@ class TunnelManager:
                 "installing": installing,
                 "pid": pid,
                 "active_remote_url": active_url,
+                "configured_remote_url": cfg_mod.PERSISTED_REMOTE_URL,
                 "quick_tunnel_url": self._quick_tunnel_url,
                 "binary_found": binary_found,
                 "resolved_binary": str(resolved_bin) if resolved_bin else "",
@@ -247,6 +257,7 @@ class TunnelManager:
                 "rathole_config_path": cfg.get("rathole_config_path", "")
                 or str(cfg_mod.DEFAULT_RATHOLE_CONFIG_PATH),
                 "has_cloudflared_token": has_cloudflared_token(),
+                "tailcat_path": self._tailcat_path if provider == "tailcat" else "",
                 "last_error": self._last_error
                 or ("" if installing else (bin_err if provider in {"cloudflared", "rathole"} and not binary_found else "")),
             }
@@ -308,9 +319,9 @@ class TunnelManager:
                         if self._proc is proc:
                             changed = self._quick_tunnel_url != url
                             self._quick_tunnel_url = url
-                            cfg_mod.set_runtime_remote_url(url)
+                            effective_url = cfg_mod.set_runtime_remote_url(url)
                     self._log_info(f"Quick-tunnel active URL detected: {url}")
-                    if changed:
+                    if changed and effective_url == url:
                         from backend.services.url_sync import push_remote_url_to_sync
 
                         sid = get_server_identity()["server_id"]
@@ -340,6 +351,9 @@ class TunnelManager:
             self._last_error = ""
             self._log_info("Custom external reverse-proxy mode active (no managed subprocess)")
             return True
+
+        if provider == "tailcat":
+            return self._spawn_tailcat_locked(cfg)
 
         binary, bin_err = resolve_tunnel_binary(provider, cfg.get("binary_path", ""))
         if binary is None:
@@ -394,6 +408,132 @@ class TunnelManager:
             daemon=True,
         ).start()
         return True
+
+    def _spawn_tailcat_locked(self, cfg: dict) -> bool:
+        binary, err = resolve_tunnel_binary("tailcat", cfg.get("binary_path", ""))
+        if binary is None:
+            self._last_error = "Tailcat sidecar is not installed; build it with native/tailcat/build.ps1"
+            self._log_warn(self._last_error)
+            return False
+
+        private_key, psk, _ = get_tailcat_identity()
+        if not private_key or not psk:
+            try:
+                made = subprocess.run(
+                    [str(binary), "keygen"], capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=20, check=True,
+                    cwd=str(cfg_mod.USER_DATA_DIR),
+                )
+                identity = json.loads(made.stdout)
+                private_key = str(identity.get("private_key") or "").strip()
+                psk = str(identity.get("preshared_key") or "").strip()
+                if not private_key or not psk:
+                    raise ValueError("empty Tailcat identity")
+                set_tailcat_identity(private_key, psk)
+            except Exception:
+                self._last_error = "Tailcat identity generation failed"
+                self._log_warn(self._last_error)
+                return False
+
+        try:
+            kwargs: dict = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.DEVNULL,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+                "shell": False,
+                "cwd": str(cfg_mod.USER_DATA_DIR),
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = _CREATE_NO_WINDOW
+            proc = self._popen_factory(
+                [str(binary), "serve", str(cfg_mod.SERVER_PORT)], **kwargs
+            )
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps({"private_key": private_key, "preshared_key": psk}))
+            proc.stdin.close()
+            ready = threading.Event()
+            self._tailcat_ready_queue = (proc, ready)
+            self._proc = proc
+            self._started_at = time.monotonic()
+            threading.Thread(
+                target=self._consume_tailcat_pipe,
+                args=(proc, ready),
+                name="NodeCloudTailcatEvents",
+                daemon=True,
+            ).start()
+            if not ready.wait(timeout=35) or proc.poll() is not None or not self._tailcat_address:
+                if proc.poll() is None:
+                    proc.terminate()
+                self._proc = None
+                if not self._last_error:
+                    self._last_error = "Tailcat did not become ready"
+                self._log_warn(self._last_error)
+                return False
+            self._tailcat_path = "offline"
+            self._last_error = ""
+            self._log_info("Tailcat Online Access started")
+            return True
+        except Exception:
+            self._proc = None
+            self._last_error = "Tailcat process could not start"
+            self._log_warn(self._last_error)
+            return False
+
+    def _consume_tailcat_pipe(self, proc: subprocess.Popen, ready: threading.Event) -> None:
+        pipe = getattr(proc, "stdout", None)
+        if pipe is None:
+            ready.set()
+            return
+        try:
+            for line in iter(pipe.readline, ""):
+                try:
+                    item = json.loads(line)
+                except Exception:
+                    continue
+                kind = str(item.get("type") or "")
+                if kind == "ready":
+                    address = str(item.get("address") or "").strip()
+                    try:
+                        private_key, psk, _ = get_tailcat_identity()
+                        set_tailcat_identity(private_key, psk, address)
+                        self._tailcat_address = address
+                    except Exception:
+                        self._tailcat_address = ""
+                    ready.set()
+                elif kind == "status":
+                    path = str(item.get("path") or "offline")
+                    self._tailcat_path = path if path in {"offline", "direct", "relay"} else "offline"
+                elif kind == "error":
+                    message = str(item.get("error") or "Tailcat startup failed").strip()
+                    self._last_error = redact_secret_text(message)[:300]
+                    ready.set()
+        except Exception:
+            ready.set()
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    def pairing_tailcat_address(self) -> str:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return ""
+            return self._tailcat_address
+
+    def rotate_tailcat_identity(self) -> dict:
+        with self._lock:
+            was_running = self._proc is not None and self._proc.poll() is None
+        self.stop()
+        set_tailcat_identity("", "", "")
+        self._tailcat_address = ""
+        if was_running:
+            return self.start()
+        return self.get_status()
 
     def _monitor_loop(self) -> None:
         while not self._stop_event.is_set():

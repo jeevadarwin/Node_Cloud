@@ -40,6 +40,7 @@ _QUERY_SECRET_RE = re.compile(r"([?&](?:token|sig|api_token|access_token)=)([^&\
 _HEADER_SECRET_RE = re.compile(
     r"(?i)\b(x-api-key|authorization|x-auth-signature)(\s*[:=]\s*(?:bearer\s+)?)([^\r\n,;\"'\s]+)"
 )
+_TAILCAT_ADDRESS_RE = re.compile(r"\btc[A-Za-z0-9_-]{20,}\b")
 
 SIGNED_TS_SKEW_SECONDS = 90
 _NONCE_TTL_SECONDS = 180.0
@@ -51,6 +52,7 @@ _READ_ONLY_ALLOWED_POST = {
     "/api/auth/sign",
     "/api/auth/renew",
     "/api/auth/register-key",
+    "/api/auth/client-cert",
     "/api/music/heartbeat",
     "/api/music/playback-state",
 }
@@ -106,6 +108,7 @@ def redact_secret_text(text: str) -> str:
         return text
     out = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", text)
     out = _HEADER_SECRET_RE.sub(r"\1\2[REDACTED]", out)
+    out = _TAILCAT_ADDRESS_RE.sub("[REDACTED]", out)
     for secret_val in list(_RAW_SECRETS_IN_MEM):
         if secret_val and len(secret_val) >= 8 and secret_val in out:
             out = out.replace(secret_val, "[REDACTED]")
@@ -148,7 +151,10 @@ def is_auth_enabled() -> bool:
 
 
 _DPAPI_PREFIX = "dpapi:"
-_PROTECTED_SECRET_FIELDS = ("signing_secret", "sync_key", "cloudflared_token", "github_gist_token")
+_PROTECTED_SECRET_FIELDS = (
+    "signing_secret", "sync_key", "cloudflared_token", "github_gist_token",
+    "tailcat_private_key", "tailcat_preshared_key", "tailcat_address",
+)
 
 
 class _DataBlob(ctypes.Structure):
@@ -257,6 +263,9 @@ def _load_or_upgrade_secret_store() -> dict[str, str]:
     cloudflared_token = _dpapi_unprotect(str(existing_data.get("cloudflared_token") or "").strip())
     sync_key = _dpapi_unprotect(str(existing_data.get("sync_key") or "").strip())
     github_gist_token = _dpapi_unprotect(str(existing_data.get("github_gist_token") or "").strip())
+    tailcat_private_key = _dpapi_unprotect(str(existing_data.get("tailcat_private_key") or "").strip())
+    tailcat_preshared_key = _dpapi_unprotect(str(existing_data.get("tailcat_preshared_key") or "").strip())
+    tailcat_address = _dpapi_unprotect(str(existing_data.get("tailcat_address") or "").strip())
     version = int(existing_data.get("version") or 1)
 
     dirty = False
@@ -306,6 +315,15 @@ def _load_or_upgrade_secret_store() -> dict[str, str]:
     if github_gist_token:
         store["github_gist_token"] = github_gist_token
         _RAW_SECRETS_IN_MEM.add(github_gist_token)
+    if tailcat_private_key:
+        store["tailcat_private_key"] = tailcat_private_key
+        _RAW_SECRETS_IN_MEM.add(tailcat_private_key)
+    if tailcat_preshared_key:
+        store["tailcat_preshared_key"] = tailcat_preshared_key
+        _RAW_SECRETS_IN_MEM.add(tailcat_preshared_key)
+    if tailcat_address:
+        store["tailcat_address"] = tailcat_address
+        _RAW_SECRETS_IN_MEM.add(tailcat_address)
     if dirty or not target_path.exists():
         _write_secret_store(store)
 
@@ -390,6 +408,47 @@ def set_cloudflared_token(token: Optional[str]) -> bool:
     _write_secret_store(store)
     _SECRET_LOCK_CACHE = store
     return bool(clean)
+
+
+def get_tailcat_identity() -> tuple[str, str, str]:
+    """Return the protected Tailcat private key, PSK, and address for internal use."""
+    store = _SECRET_LOCK_CACHE or _load_or_upgrade_secret_store()
+    return (
+        str(store.get("tailcat_private_key") or ""),
+        str(store.get("tailcat_preshared_key") or ""),
+        str(store.get("tailcat_address") or ""),
+    )
+
+
+def set_tailcat_identity(private_key: str, preshared_key: str, address: str = "") -> None:
+    """Persist Tailcat identity/address in DPAPI protected, owner-only secret storage."""
+    global _SECRET_LOCK_CACHE
+    private = str(private_key or "").strip()
+    psk = str(preshared_key or "").strip()
+    clean_address = str(address or "").strip()
+    if bool(private) != bool(psk):
+        raise ValueError("Tailcat identity must include both keys")
+    if clean_address and not re.fullmatch(r"tc[A-Za-z0-9_-]{20,}", clean_address):
+        raise ValueError("Invalid Tailcat address")
+    store = dict(_SECRET_LOCK_CACHE or _load_or_upgrade_secret_store())
+    if private:
+        store["tailcat_private_key"] = private
+        store["tailcat_preshared_key"] = psk
+        _RAW_SECRETS_IN_MEM.update((private, psk))
+    else:
+        store.pop("tailcat_private_key", None)
+        store.pop("tailcat_preshared_key", None)
+    if clean_address:
+        store["tailcat_address"] = clean_address
+        _RAW_SECRETS_IN_MEM.add(clean_address)
+    else:
+        store.pop("tailcat_address", None)
+    _write_secret_store(store)
+    _SECRET_LOCK_CACHE = store
+
+
+def get_tailcat_address() -> str:
+    return get_tailcat_identity()[2]
 
 
 def _verify_token_with_context(
@@ -727,6 +786,7 @@ def _is_role_permitted(role: str, method: str, path: str) -> bool:
         if m == "POST" and path in {
             "/api/auth/renew",
             "/api/auth/register-key",
+            "/api/auth/client-cert",
             "/api/upload",
             "/api/photos/upload",
             "/api/photos/check_existing",

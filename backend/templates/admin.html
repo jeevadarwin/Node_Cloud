@@ -128,7 +128,7 @@
     <section class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
         <div>
-          <h2>Online Access</h2>
+          <h2>Tailcat Online Access</h2>
           <div style="margin-top:6px;">
             <span id="onlineStatusBadge" class="badge badge-idle">LAN Only</span>
           </div>
@@ -139,23 +139,9 @@
         </label>
       </div>
 
-      <div id="onlineUrlRow" class="link-pill" style="display:none;">
-        <code id="onlineUrlText"></code>
-        <button class="sec" style="padding:5px 10px; font-size:12px;" onclick="copyOnlineUrl()">Copy</button>
-      </div>
+      <div class="muted" style="font-size:12px; margin-top:8px;">Secure online connection for paired devices. LAN access remains available on your network.</div>
       <div id="onlineErrorLine" class="muted" style="color:var(--red); font-size:12px; margin-top:8px; display:none;"></div>
-
-      <details id="autoSyncDrawer">
-        <summary>Auto-Sync When Away <span id="autoSyncBadge" class="badge badge-idle" style="margin-left:6px;">Off</span></summary>
-        <div id="autoSyncSetupRow" class="row" style="margin-bottom:6px;">
-          <input id="gistTokenInput" type="password" placeholder="GitHub Gist Token (gist scope)">
-          <button onclick="enableAutoSync()">Enable Auto-Sync</button>
-        </div>
-        <div id="autoSyncActiveRow" style="display:none; justify-content:space-between; align-items:center; gap:8px;">
-          <span class="muted" style="color:var(--green);">Auto-Sync Active</span>
-          <button class="sec" style="padding:6px 10px; font-size:12px;" onclick="disableAutoSync()">Turn Off</button>
-        </div>
-      </details>
+      <div id="tailcatStateLine" class="muted" style="font-size:12px; margin-top:8px; display:none;"></div>
     </section>
 
     <!-- Card 2: Connect a Device -->
@@ -236,38 +222,22 @@
           <button class="sec" onclick="regenTlsCert()">Regenerate Cert</button>
         </div>
         <div class="muted" id="tlsCertHint" style="font-size:11px; word-break:break-all; margin-bottom:10px;"></div>
+        <div class="row" style="margin-bottom:6px;">
+          <label style="display:flex; align-items:center; gap:8px; font-size:12px; cursor:pointer;">
+            <input type="checkbox" id="mtlsCheck">
+            <span>Enable Optional mTLS (Device Client CA)</span>
+          </label>
+          <button class="sec" onclick="saveMtlsMode()">Save</button>
+        </div>
+        <div class="muted" style="font-size:11px; margin-bottom:10px;">
+          Requires Local HTTPS + server restart. Uses optional TLS handshake verification so QR pairing does not deadlock; paired devices can then enroll a client certificate via <code>POST /api/auth/client-cert</code>.
+        </div>
         <div class="muted" style="font-size:12px;">Server ID: <code id="secServerId">—</code></div>
         <div style="margin-top:12px;">
           <button class="danger" style="font-size:12px; padding:7px 11px;" onclick="rotateAll()">Rotate All Device Tokens</button>
         </div>
       </div>
 
-      <div class="card" style="padding:16px;">
-        <h3>Custom Tunnel / Permanent Domain</h3>
-        <div class="row">
-          <select id="tunnelProviderSelect" onchange="onTunnelProviderChange()">
-            <option value="none">None / LAN Only</option>
-            <option value="cloudflared">Cloudflare Tunnel</option>
-            <option value="rathole">Rathole TCP Tunnel</option>
-            <option value="custom">Custom Reverse Proxy</option>
-          </select>
-          <button class="sec" onclick="startAdvTunnel()">Start</button>
-          <button class="sec" onclick="stopAdvTunnel()">Stop</button>
-        </div>
-        <div id="advTunnelBinRow" class="row"><input id="tunnelBinaryInput" placeholder="Binary path override"></div>
-        <div id="advTunnelCfRow" class="row"><input id="tunnelCfTokenInput" type="password" placeholder="Cloudflare named tunnel token"></div>
-        <div id="advTunnelRhRow" class="row"><input id="tunnelRatholeCfgInput" placeholder="Rathole config path"></div>
-        <div class="row"><input id="remoteUrlInput" placeholder="Custom Remote HTTPS URL"></div>
-        <div class="row" style="justify-content:space-between; flex-wrap:wrap; margin-bottom:0;">
-          <label style="display:flex; align-items:center; gap:6px; font-size:12px; cursor:pointer;">
-            <input type="checkbox" id="mtlsCheck" style="width:auto; flex:none;"> Require mTLS
-          </label>
-          <label style="display:flex; align-items:center; gap:6px; font-size:12px; cursor:pointer;">
-            <input type="checkbox" id="tunnelAutoStartCheck" style="width:auto; flex:none;"> Auto-start
-          </label>
-          <button class="sec" onclick="saveAdvancedTunnel()">Save</button>
-        </div>
-      </div>
     </div>
 
     <div class="card" style="padding:16px; margin-top:14px;">
@@ -328,16 +298,14 @@ async function loadOverview() {
 
   document.getElementById('netModeSelect').value = data.network_mode || 'trusted_lan';
   document.getElementById('tlsModeSelect').value = data.tls_enabled ? 'true' : 'false';
-  document.getElementById('secServerId').textContent = data.server_id || '—';
-  document.getElementById('remoteUrlInput').value = data.remote_url || '';
   document.getElementById('mtlsCheck').checked = Boolean(data.mtls_enabled);
+  document.getElementById('secServerId').textContent = data.server_id || '—';
   const ci = data.cert_info;
   document.getElementById('tlsCertHint').textContent = ci
     ? `SHA-256: ${ci.cert_sha256}`
     : 'No TLS cert generated.';
 
   if (data.tunnel) renderOnlineStatus(data.tunnel);
-  if (data.url_sync) renderAutoSync(data.url_sync);
 
   // Drives
   drivesState = {};
@@ -448,8 +416,6 @@ async function loadOverview() {
 function renderOnlineStatus(st) {
   const toggle = document.getElementById('onlineToggleInput');
   const badge = document.getElementById('onlineStatusBadge');
-  const urlRow = document.getElementById('onlineUrlRow');
-  const urlText = document.getElementById('onlineUrlText');
   const errLine = document.getElementById('onlineErrorLine');
 
   const status = st.status || (st.running ? 'online' : 'stopped');
@@ -472,15 +438,6 @@ function renderOnlineStatus(st) {
     badge.textContent = 'LAN Only';
   }
 
-  if (st.active_remote_url) {
-    urlRow.style.display = 'flex';
-    urlText.textContent = st.active_remote_url;
-    document.getElementById('remoteUrlInput').value = st.active_remote_url;
-  } else {
-    urlRow.style.display = 'none';
-    urlText.textContent = '';
-  }
-
   if (st.last_error && !st.installing) {
     errLine.style.display = 'block';
     errLine.textContent = st.last_error;
@@ -488,12 +445,12 @@ function renderOnlineStatus(st) {
     errLine.style.display = 'none';
   }
 
-  // Sync Advanced tunnel fields
-  document.getElementById('tunnelProviderSelect').value = st.provider || 'none';
-  document.getElementById('tunnelBinaryInput').value = st.binary_path || '';
-  document.getElementById('tunnelRatholeCfgInput').value = st.rathole_config_path || '';
-  document.getElementById('tunnelAutoStartCheck').checked = Boolean(st.auto_start);
-  onTunnelProviderChange();
+  const tailcatActive = st.provider === 'tailcat';
+  const tailcatLine = document.getElementById('tailcatStateLine');
+  tailcatLine.style.display = tailcatActive ? 'block' : 'none';
+  tailcatLine.textContent = tailcatActive
+    ? `Tailcat path: ${st.tailcat_path === 'direct' ? 'Direct P2P' : st.tailcat_path === 'relay' ? 'Relay' : st.running ? 'Waiting for device' : 'Offline'}`
+    : '';
 
   if (status === 'installing' || status === 'starting') {
     if (!statusPollTimer) {
@@ -526,10 +483,15 @@ async function toggleOnlineAccess(enabled) {
   showToast(enabled ? 'Online Access enabled' : 'Switched to LAN Only');
 }
 
-function copyOnlineUrl() {
-  const txt = document.getElementById('onlineUrlText').textContent.trim();
-  if (!txt) return;
-  navigator.clipboard.writeText(txt).then(() => showToast('Copied Online URL'));
+async function rotateTailcatIdentity() {
+  if (!confirm('Rotate the Tailcat identity? Existing device pairing codes will stop working until devices are paired again.')) return;
+  const res = await fetch('/api/admin/tunnel/tailcat/rotate', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({confirm: true})
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return showToast(data.detail || 'Could not rotate Tailcat identity');
+  renderOnlineStatus(data);
+  showToast('Tailcat identity rotated; pair devices again');
 }
 
 function renderAutoSync(sync) {
@@ -774,6 +736,16 @@ async function saveTlsMode() {
   if (res.ok) { showToast('HTTPS mode saved (restart server to apply)'); loadOverview(); }
 }
 
+async function saveMtlsMode() {
+  const mtls_enabled = document.getElementById('mtlsCheck').checked;
+  const res = await fetch('/api/admin/network', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mtls_enabled }),
+  });
+  if (res.ok) { showToast('mTLS setting saved (restart server to apply)'); loadOverview(); }
+}
+
 async function regenTlsCert() {
   const res = await fetch('/api/admin/tls/regenerate', { method: 'POST' });
   if (res.ok) { showToast('Cert regenerated'); loadOverview(); }
@@ -784,59 +756,6 @@ async function rotateAll() {
   document.getElementById('qrBox').style.display = 'none';
   showToast('All tokens rotated');
   loadOverview();
-}
-
-function onTunnelProviderChange() {
-  const prov = document.getElementById('tunnelProviderSelect').value;
-  document.getElementById('advTunnelBinRow').style.display = (prov === 'cloudflared' || prov === 'rathole') ? 'flex' : 'none';
-  document.getElementById('advTunnelCfRow').style.display = prov === 'cloudflared' ? 'flex' : 'none';
-  document.getElementById('advTunnelRhRow').style.display = prov === 'rathole' ? 'flex' : 'none';
-}
-
-async function saveAdvancedTunnel() {
-  const provider = document.getElementById('tunnelProviderSelect').value;
-  const binary_path = document.getElementById('tunnelBinaryInput').value.trim();
-  const rathole_config_path = document.getElementById('tunnelRatholeCfgInput').value.trim();
-  const auto_start = document.getElementById('tunnelAutoStartCheck').checked;
-  const cfTok = document.getElementById('tunnelCfTokenInput').value.trim();
-  const remote_url = document.getElementById('remoteUrlInput').value.trim();
-  const mtls_enabled = document.getElementById('mtlsCheck').checked;
-
-  const r1 = await fetch('/api/admin/tunnel/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      provider,
-      binary_path,
-      rathole_config_path,
-      auto_start,
-      ...(cfTok ? { cloudflared_token: cfTok } : {}),
-    }),
-  });
-  const r2 = await fetch('/api/admin/network', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ remote_url, mtls_enabled }),
-  });
-  if (!r1.ok || !r2.ok) return showToast('Failed to save advanced settings');
-  document.getElementById('tunnelCfTokenInput').value = '';
-  showToast('Advanced settings saved');
-  loadOverview();
-}
-
-async function startAdvTunnel() {
-  await saveAdvancedTunnel();
-  const res = await fetch('/api/admin/tunnel/start', { method: 'POST' });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    return showToast(err.detail || 'Start failed');
-  }
-  renderOnlineStatus(await res.json());
-}
-
-async function stopAdvTunnel() {
-  const res = await fetch('/api/admin/tunnel/stop', { method: 'POST' });
-  if (res.ok) renderOnlineStatus(await res.json());
 }
 
 loadOverview();

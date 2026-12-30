@@ -156,7 +156,7 @@ CACHE_SUBDIR_NAMES = {
 }
 
 VALID_SPEED_TIERS = {"fastest", "lower"}
-VALID_TUNNEL_PROVIDERS = {"none", "cloudflared", "rathole", "custom"}
+VALID_TUNNEL_PROVIDERS = {"none", "tailcat", "cloudflared", "rathole", "custom"}
 
 
 def _sync_drive_tiers(drives: dict[str, str], raw_tiers: Optional[dict[str, str]] = None) -> dict[str, str]:
@@ -226,7 +226,9 @@ def _load_server_config() -> tuple[str, int, str, bool, str, bool, bool, dict[st
     port = int(os.environ.get("SERVER_PORT", "8000"))
     network_mode = os.environ.get("SERVER_NETWORK_MODE", "").strip().lower()
     tls_env = os.environ.get("SERVER_TLS_ENABLED", "").strip().lower()
-    tls_enabled = tls_env in {"1", "true", "yes", "on"}
+    # Default Local HTTPS to enabled so Android clients can connect immediately
+    # with certificate pinning; allow explicit opt-out via env or config.json.
+    tls_enabled = tls_env in {"1", "true", "yes", "on"} if tls_env else True
     remote_url = os.environ.get("SERVER_REMOTE_URL", "").strip().rstrip("/")
     strict_env = os.environ.get("SERVER_STRICT_SIGNED_AUTH", "").strip().lower()
     strict_signed_auth = strict_env in {"1", "true", "yes", "on"}
@@ -298,12 +300,11 @@ def _load_server_config() -> tuple[str, int, str, bool, str, bool, bool, dict[st
     if remote_url and not remote_url.lower().startswith("https://"):
         remote_url = ""
     if remote_url:
-        # Cloudflare's generic API hostname is not a public quick-tunnel URL.
+        # Quick Tunnel hosts are temporary and must never become a saved
+        # "stable" remote route.
         try:
-            if (urlsplit(remote_url).hostname or "").lower() in {
-                "api.trycloudflare.com",
-                "trycloudflare.com",
-            }:
+            hostname = (urlsplit(remote_url).hostname or "").lower()
+            if hostname == "trycloudflare.com" or hostname.endswith(".trycloudflare.com"):
                 remote_url = ""
         except ValueError:
             remote_url = ""
@@ -354,6 +355,7 @@ def get_cors_allowed_origins() -> list[str]:
     for scheme in ("http", "https"):
         for host in ("127.0.0.1", "localhost", "[::1]"):
             origins.append(f"{scheme}://{host}:{SERVER_PORT}")
+            origins.append(f"{scheme}://{host}:{SERVER_PORT + 1}")
             origins.append(f"{scheme}://{host}")
     if REMOTE_URL and REMOTE_URL.lower().startswith("https://"):
         parsed = urlsplit(REMOTE_URL)
@@ -531,10 +533,8 @@ def set_network_security_config(
             raise ValueError("remote_url must start with https://")
         if clean_url:
             try:
-                if (urlsplit(clean_url).hostname or "").lower() in {
-                    "api.trycloudflare.com",
-                    "trycloudflare.com",
-                }:
+                hostname = (urlsplit(clean_url).hostname or "").lower()
+                if hostname == "trycloudflare.com" or hostname.endswith(".trycloudflare.com"):
                     clean_url = ""
             except ValueError:
                 clean_url = ""
@@ -565,10 +565,12 @@ def get_tunnel_config() -> dict:
 
 
 def set_runtime_remote_url(url: Optional[str]) -> str:
-    """Update active runtime REMOTE_URL (e.g. ephemeral quick-tunnel URL) without wiping saved config."""
+    """Use a configured remote route in preference to an ephemeral tunnel URL."""
     global REMOTE_URL
     clean = (url or "").strip().rstrip("/")
-    if clean and clean.lower().startswith("https://"):
+    if PERSISTED_REMOTE_URL:
+        REMOTE_URL = PERSISTED_REMOTE_URL
+    elif clean and clean.lower().startswith("https://"):
         REMOTE_URL = clean
     else:
         REMOTE_URL = PERSISTED_REMOTE_URL
@@ -596,7 +598,7 @@ def set_tunnel_config(
     if provider is not None:
         clean_prov = provider.strip().lower()
         if clean_prov not in VALID_TUNNEL_PROVIDERS:
-            raise ValueError("provider must be 'none', 'cloudflared', 'rathole', or 'custom'")
+            raise ValueError("provider must be 'none', 'tailcat', 'cloudflared', 'rathole', or 'custom'")
         cur["provider"] = clean_prov
     if binary_path is not None:
         cur["binary_path"] = binary_path.strip()

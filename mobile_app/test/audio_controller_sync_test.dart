@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:local_cloud_app/services/api_client.dart';
 import 'package:local_cloud_app/services/audio_controller.dart';
+import 'package:local_cloud_app/services/audio_stream_cache.dart';
 import 'package:local_cloud_app/services/offline_music_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -284,6 +285,33 @@ void main() {
       expect(svc.localAudioPath(2105, expectedRelPath: 'Music/Darwinn/109 - Stitches.mp4'), isNull);
     } finally {
       await tempDir.delete(recursive: true);
+    }
+  });
+
+  test('AudioController uses resilient AndroidLoadControl and AudioStreamCache evicts LRU over cap', () async {
+    final loadCfg = AudioController.defaultLoadConfiguration.androidLoadControl!;
+    expect(loadCfg.minBufferDuration, const Duration(seconds: 30));
+    expect(loadCfg.maxBufferDuration, const Duration(seconds: 90));
+    expect(loadCfg.bufferForPlaybackDuration, const Duration(milliseconds: 1500));
+    expect(loadCfg.bufferForPlaybackAfterRebufferDuration, const Duration(seconds: 4));
+    expect(loadCfg.prioritizeTimeOverSizeThresholds, isTrue);
+
+    final cacheDir = await Directory.systemTemp.createTemp('audio_cache_lru_');
+    try {
+      final cache = AudioStreamCache(
+        maxBytes: 10,
+        maxFileBytes: 10,
+        cacheDirOverride: cacheDir,
+      );
+      final oldFile = File('${cacheDir.path}/old.mp3')..writeAsBytesSync(List.filled(6, 1));
+      await oldFile.setLastModified(DateTime.now().subtract(const Duration(minutes: 5)));
+      final newFile = File('${cacheDir.path}/new.mp3')..writeAsBytesSync(List.filled(6, 2));
+      await newFile.setLastModified(DateTime.now());
+      await cache.evictIfNeeded();
+      expect(await oldFile.exists(), isFalse);
+      expect(await newFile.exists(), isTrue);
+    } finally {
+      await cacheDir.delete(recursive: true);
     }
   });
 }

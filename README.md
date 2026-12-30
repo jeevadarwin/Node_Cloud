@@ -2,6 +2,31 @@
 
 An offline-first personal cloud server powered by **FastAPI + Uvicorn + SQLite** for Windows/PC and a **Flutter** client for Android and Web. Built to turn a laptop and external HDDs into a private, hotspot-friendly hub for files, photos, music, videos, e-books, and notes.
 
+## Built-in Tailcat Online Access
+
+The server sidecar and Android forwarder are built from the same pinned upstream
+Tailcat module (`github.com/tailscale/tailcat v0.8.0`) in `native/tailcat/go.mod`.
+The server advertises only the Node Cloud TCP port. Android uses a bundled
+Go C-shared library to open a loopback listener; requests continue through the
+existing per-device token and ECDSA request-signing checks.
+
+Developer build prerequisites are Go 1.27.5 (or a Go toolchain that can select
+it automatically) and, for Android, Android NDK 28 or newer. Set
+`ANDROID_NDK_HOME` if the NDK is not under `%LOCALAPPDATA%\Android\Sdk\ndk`.
+From the project root, run:
+
+```powershell
+./native/tailcat/build.ps1
+```
+
+The script runs the Go tests, builds `data/bin/tailcat-sidecar.exe`, and builds
+arm64-v8a and x86_64 Android shared libraries into the app's `jniLibs` tree.
+The native artifacts are generated outputs and should not be committed. For a
+desktop Linux or macOS sidecar, use `-DesktopOS linux` or `-DesktopOS darwin`.
+Tailcat addresses and key material are bearer secrets; the server stores them
+in the protected secret store and the phone stores its paired address in
+Flutter Secure Storage.
+
 > [!IMPORTANT]
 > **Network Binding & Firewall Guidance:** Use `localhost_only` (`127.0.0.1`) with an outbound HTTPS tunnel when on shared or untrusted Wi-Fi. When using `trusted_lan` (`0.0.0.0`) on a private home network or mobile hotspot, enable **HTTPS / TLS** in the Admin Dashboard, keep your Windows Firewall profile on **Private**, and never expose port `8000` directly to public Wi-Fi or the open internet without TLS.
 
@@ -71,7 +96,7 @@ winget install DenoLand.Deno
 ```powershell
 python main.py
 ```
-- **PC Admin Dashboard (Always Available):** Open `http://127.0.0.1:8000/admin` (or double-click [Open_Admin_UI.bat](Open_Admin_UI.bat)) on the host PC immediately after starting the server.
+- **PC Admin Dashboard (Always Available):** Open `http://127.0.0.1:8001/admin` (or double-click [Open_Admin_UI.bat](Open_Admin_UI.bat)) on the host PC when Local HTTPS is enabled (default), or `http://127.0.0.1:8000/admin` when `tls_enabled` is disabled.
 - **Browser Web UI (`GET /`):** Requires building the Flutter web bundle (`cd mobile_app && flutter build web --release`). Without that build, `GET /` returns `404` while `/admin` and all `/api/*` endpoints remain available.
 - **Android Compatibility:** Works across all Android devices (Samsung, Google Pixel, Xiaomi, OnePlus, Vivo, iQOO, and stock Android) over HTTPS with certificate fingerprint pinning.
 
@@ -101,11 +126,16 @@ For a silent background icon in the Windows 11 notification area (no console win
   Register-ScheduledTask -TaskName "LocalMediaServer" -Action $Action -Trigger $Trigger -Settings $Settings -RunLevel Highest
   ```
 
-### 4. Build the Flutter Android APK / Web UI
+### 4. Build the Tailcat Native Binaries & Flutter Android APK / Web UI
+Compiled native Tailcat binaries (`data/bin/tailcat-sidecar.exe` and Android `libtailcat_bridge.so` in `mobile_app/android/app/src/main/jniLibs/`) are gitignored; rebuild them from source with Go + Android NDK before packaging:
+```powershell
+powershell -ExecutionPolicy Bypass -File native/tailcat/build.ps1
+```
+Then build the Flutter client:
 ```powershell
 cd mobile_app
 flutter pub get
-flutter build apk --release
+flutter build apk --release --target-platform android-arm64
 # Optional Web UI bundle served by FastAPI at /:
 flutter build web --release
 ```

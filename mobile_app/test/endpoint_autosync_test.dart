@@ -7,6 +7,7 @@ import 'package:http/testing.dart';
 import 'package:local_cloud_app/services/api_client.dart';
 import 'package:local_cloud_app/services/endpoint_manager.dart';
 import 'package:local_cloud_app/services/sync_crypto.dart';
+import 'package:local_cloud_app/services/tailcat_bridge.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -95,26 +96,14 @@ void main() {
     em.dispose();
   });
 
-  test('EndpointManager falls back to encrypted sync pointer when LAN and stale remote URL both fail', () async {
-    const keyB64 = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=';
-    const pointerUrl = 'https://gist.githubusercontent.com/u/g1/raw/nodecloud_route.json';
-    const encryptedEnvelope = <String, dynamic>{
-      'v': 1,
-      'iv': 'AAECAwQFBgcICQoL',
-      'ct': 'PCCkfqiKtn7SNOXnk9NaBfei90fKVHASXRDI5nEGddYvZNyFzK197RDCE4z64gZbgTRCoXilxqhJ8lhGcYfX1NJPtAz-ol8Pf3mbTMOte5hc670HEjwyHN_Hr_tByI29-8hp1tlTAhQ5nJm21va1dl18u-vG',
-    };
-
-    var pointerHits = 0;
+  test('EndpointManager fails over to Tailcat when LAN fails and goes offline when Tailcat mismatches server_id', () async {
     var unbindCount = 0;
-    var now = DateTime.utc(2026, 12, 28, 12, 0, 0);
+    final forwarder = MockTailcatForwarder(port: 43203);
 
     final em = EndpointManager(
       localBaseUrl: 'http://192.168.137.1:8000',
-      remoteBaseUrl: 'https://dead-old-tunnel.trycloudflare.com',
-      syncPointerUrl: pointerUrl,
-      syncKey: keyB64,
+      tailcatForwarder: forwarder,
       expectedServerId: 'srv-sync-1',
-      nowFn: () => now,
       isOnWifiFn: () async => false,
       bindWifiFn: () async => false,
       unbindNetworkFn: () async {
@@ -125,14 +114,7 @@ void main() {
         if (u.startsWith('http://192.168.137.1:8000')) {
           throw const SocketException('Away from LAN');
         }
-        if (u.startsWith('https://dead-old-tunnel.trycloudflare.com')) {
-          throw const SocketException('Old quick-tunnel expired');
-        }
-        if (u == pointerUrl) {
-          pointerHits++;
-          return http.Response(jsonEncode(encryptedEnvelope), 200);
-        }
-        if (u == 'https://new-cloud.trycloudflare.com/api/health') {
+        if (u == 'http://127.0.0.1:43203/api/health') {
           return http.Response(
             jsonEncode({'ok': true, 'server_id': 'srv-sync-1'}),
             200,
@@ -142,38 +124,32 @@ void main() {
       }),
     );
 
+    await em.saveConfig(tailcatAddressValue: 'tcTESTSYNC111111111111111111111111111111111');
     final mode = await em.refreshRoute(force: true);
     expect(mode, RouteMode.online);
-    expect(em.activeBaseUrl, 'https://new-cloud.trycloudflare.com');
-    expect(em.remoteBaseUrl, 'https://new-cloud.trycloudflare.com');
-    expect(pointerHits, 1);
+    expect(em.activeBaseUrl, 'http://127.0.0.1:43203');
     expect(unbindCount, greaterThanOrEqualTo(1));
 
-    // Verify rate-limit cooldown when both routes fail inside 15 seconds
+    final badForwarder = MockTailcatForwarder(port: 43204);
     final emOffline = EndpointManager(
       localBaseUrl: 'http://192.168.137.1:8000',
-      remoteBaseUrl: 'https://dead-old.trycloudflare.com',
-      syncPointerUrl: pointerUrl,
-      syncKey: keyB64,
+      tailcatForwarder: badForwarder,
       expectedServerId: 'srv-other-mismatch',
-      nowFn: () => now,
       isOnWifiFn: () async => false,
       unbindNetworkFn: () async {},
       clientFactory: () => MockClient((req) async {
-        if (req.url.toString() == pointerUrl) {
-          pointerHits++;
-          return http.Response(jsonEncode(encryptedEnvelope), 200);
+        if (req.url.toString() == 'http://127.0.0.1:43204/api/health') {
+          return http.Response(
+            jsonEncode({'ok': true, 'server_id': 'srv-sync-1'}),
+            200,
+          );
         }
         throw const SocketException('unreachable');
       }),
     );
 
+    await emOffline.saveConfig(tailcatAddressValue: 'tcTESTSYNC222222222222222222222222222222222');
     expect(await emOffline.refreshRoute(force: true), RouteMode.offline);
-    expect(pointerHits, 2);
-    // Within 15s -> must NOT re-fetch pointer
-    now = now.add(const Duration(seconds: 5));
-    expect(await emOffline.refreshRoute(force: true), RouteMode.offline);
-    expect(pointerHits, 2);
 
     em.dispose();
     emOffline.dispose();

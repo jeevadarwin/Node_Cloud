@@ -52,64 +52,66 @@ class _FakeProc:
         return self._rc
 
 
-def test_online_toggle_installs_and_toggles_cloudflared(isolated_env, monkeypatch):
+def test_online_toggle_forces_tailcat_even_when_cloudflare_was_saved(isolated_env, monkeypatch):
     local = isolated_env["local_client"]
-    installed_paths: list[Path] = []
-    fake_proc = _FakeProc(
-        stderr_lines=[
-            "2026-12-28T09:00:00Z INF https://auto-cloud-1234.trycloudflare.com\n",
-        ]
-    )
+    cfg_mod.set_tunnel_config(provider="cloudflared", cfg_path=isolated_env["cfg_path"])
+    mgr = TunnelManager()
+    starts: list[str] = []
 
-    def _mock_download(dest_tmp: Path) -> None:
-        dest_tmp.parent.mkdir(parents=True, exist_ok=True)
-        dest_tmp.write_bytes(b"MZ-mock-cloudflared-binary")
-        installed_paths.append(dest_tmp)
+    def _start() -> dict:
+        starts.append("tailcat")
+        return {"provider": "tailcat", "status": "online", "running": True, "auto_start": True}
 
-    # Isolate resolution away from any system-installed cloudflared on the host machine
-    monkeypatch.setattr(tunnel_mod.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(tunnel_mod, "_standard_windows_candidates", lambda _prov: [])
+    def _stop() -> dict:
+        return {"provider": "tailcat", "status": "stopped", "running": False, "auto_start": False}
 
-    mgr = TunnelManager(
-        popen_factory=lambda cmd, **kw: fake_proc,
-        download_fn=_mock_download,
-    )
+    monkeypatch.setattr(mgr, "start", _start)
+    monkeypatch.setattr(mgr, "stop", _stop)
     monkeypatch.setattr(tunnel_mod, "tunnel_manager", mgr)
     import backend.routers.admin as admin_mod
 
     monkeypatch.setattr(admin_mod, "tunnel_manager", mgr)
 
-    try:
-        res_on = local.post("/api/admin/online/toggle", json={"enabled": True})
-        assert res_on.status_code == 200, res_on.text
+    res_on = local.post("/api/admin/online/toggle", json={"enabled": True})
+    assert res_on.status_code == 200, res_on.text
+    assert res_on.json()["provider"] == "tailcat"
+    assert starts == ["tailcat"]
+    cfg_saved = json.loads(isolated_env["cfg_path"].read_text(encoding="utf-8"))
+    assert cfg_saved["tunnel"]["provider"] == "tailcat"
+    assert cfg_saved["tunnel"]["auto_start"] is True
 
-        # Wait for background install + start + stderr parse
-        deadline = time.monotonic() + 3.0
-        st = res_on.json()
-        while time.monotonic() < deadline and st.get("status") != "online":
-            time.sleep(0.05)
-            st = local.get("/api/admin/tunnel/status").json()
+    res_off = local.post("/api/admin/online/toggle", json={"enabled": False})
+    assert res_off.status_code == 200
+    assert res_off.json()["running"] is False
 
-        assert st["provider"] == "cloudflared"
-        assert st["auto_start"] is True
-        assert st["running"] is True
-        assert st["status"] == "online"
-        assert st["active_remote_url"] == "https://auto-cloud-1234.trycloudflare.com"
-        assert installed_paths and not installed_paths[0].exists()
-        assert (cfg_mod.BIN_DIR / ("cloudflared.exe" if tunnel_mod.sys.platform == "win32" else "cloudflared")).is_file()
 
-        cfg_saved = json.loads(isolated_env["cfg_path"].read_text(encoding="utf-8"))
-        assert cfg_saved["tunnel"]["provider"] == "cloudflared"
-        assert cfg_saved["tunnel"]["auto_start"] is True
+def test_online_toggle_honors_selected_tailcat_provider(isolated_env, monkeypatch):
+    local = isolated_env["local_client"]
+    cfg_mod.set_tunnel_config(provider="tailcat", cfg_path=isolated_env["cfg_path"])
+    mgr = TunnelManager()
+    starts: list[str] = []
 
-        res_off = local.post("/api/admin/online/toggle", json={"enabled": False})
-        assert res_off.status_code == 200
-        off_body = res_off.json()
-        assert off_body["running"] is False
-        assert off_body["auto_start"] is False
-        assert fake_proc.terminated is True
-    finally:
-        mgr.stop()
+    def _start() -> dict:
+        starts.append("tailcat")
+        return {
+            "provider": "tailcat",
+            "status": "online",
+            "running": True,
+            "auto_start": True,
+        }
+
+    monkeypatch.setattr(mgr, "start", _start)
+    monkeypatch.setattr(tunnel_mod, "tunnel_manager", mgr)
+    import backend.routers.admin as admin_mod
+
+    monkeypatch.setattr(admin_mod, "tunnel_manager", mgr)
+    res = local.post("/api/admin/online/toggle", json={"enabled": True})
+    assert res.status_code == 200, res.text
+    assert res.json()["provider"] == "tailcat"
+    assert starts == ["tailcat"]
+    saved = json.loads(isolated_env["cfg_path"].read_text(encoding="utf-8"))
+    assert saved["tunnel"]["provider"] == "tailcat"
+    assert saved["tunnel"]["auto_start"] is True
 
 
 def test_aes_gcm_sync_roundtrip_tamper_and_gist_pointer(isolated_env):

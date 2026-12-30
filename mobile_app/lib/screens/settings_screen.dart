@@ -252,9 +252,13 @@ class SettingsScreen extends StatelessWidget {
                 Icons.wifi_rounded,
               ),
               RouteMode.online => (
-                em.lastLatencyMs != null
-                    ? 'Connected Online (${em.lastLatencyMs}ms)'
-                    : 'Connected Online',
+                em.tailcatLocalPort != null
+                    ? 'Connected Online via Tailcat'
+                          '${em.tailcatPathInfo != null ? ' • ${em.tailcatPathInfo!.displayLabel}' : ''}'
+                          '${em.lastLatencyMs != null ? ' (${em.lastLatencyMs}ms)' : ''}'
+                    : (em.lastLatencyMs != null
+                          ? 'Connected Online (${em.lastLatencyMs}ms)'
+                          : 'Connected Online'),
                 const Color(0xFF38BDF8),
                 Icons.public_rounded,
               ),
@@ -404,35 +408,13 @@ class SettingsScreen extends StatelessWidget {
                             isLocal: true,
                           ),
                         ),
-                        ListTile(
-                          leading: const Icon(Icons.public_outlined),
-                          title: const Text(
-                            'Remote URL',
-                            style: TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                          subtitle: Text(
-                            em.remoteBaseUrl.isNotEmpty
-                                ? em.remoteBaseUrl
-                                : 'Not set',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 12, color: mutedFg),
-                          ),
-                          trailing: const Icon(Icons.edit_outlined, size: 18),
-                          onTap: () => editUrl(
-                            title: 'Remote URL',
-                            initial: em.remoteBaseUrl,
-                            hint: 'https://nodecloud.example.com',
-                            isLocal: false,
-                          ),
-                        ),
                         Padding(
                           padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               Text(
-                                'Connection Mode',
+                                'Connection Route',
                                 style: TextStyle(
                                   fontSize: 13,
                                   fontWeight: FontWeight.w600,
@@ -453,7 +435,7 @@ class SettingsScreen extends StatelessWidget {
                                   ),
                                   ButtonSegment<RoutePreference>(
                                     value: RoutePreference.onlineOnly,
-                                    label: Text('Online Only'),
+                                    label: Text('Tailcat Only'),
                                   ),
                                 ],
                                 selected: <RoutePreference>{em.routePreference},

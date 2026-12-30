@@ -92,6 +92,7 @@ def test_winreg_startup_toggle_temp_key():
 
 
 def test_server_controller_start_stop_restart_with_null_stdio(isolated_env):
+    isolated_env["cfg_path"].write_text('{"tls_enabled": false}', encoding="utf-8")
     port = _free_port()
     assert is_port_in_use(port) is False
 

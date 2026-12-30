@@ -10,6 +10,7 @@ import 'package:media_kit/media_kit.dart' as mk;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_client.dart';
+import 'audio_stream_cache.dart';
 import 'offline_music_service.dart';
 import '../widgets/auth_network_image.dart';
 
@@ -119,6 +120,19 @@ class AudioController extends ChangeNotifier {
   final CloudApiClient api;
   final NodeCloudAudioHandler? audioHandler;
   final OfflineMusicService? offlineMusic;
+  final AudioStreamCache streamCache;
+
+  @visibleForTesting
+  static const AudioLoadConfiguration defaultLoadConfiguration =
+      AudioLoadConfiguration(
+        androidLoadControl: AndroidLoadControl(
+          minBufferDuration: Duration(seconds: 30),
+          maxBufferDuration: Duration(seconds: 90),
+          bufferForPlaybackDuration: Duration(milliseconds: 1500),
+          bufferForPlaybackAfterRebufferDuration: Duration(seconds: 4),
+          prioritizeTimeOverSizeThresholds: true,
+        ),
+      );
 
   AndroidEqualizer? _androidEq;
   AndroidLoudnessEnhancer? _androidLoudness;
@@ -278,25 +292,17 @@ class AudioController extends ChangeNotifier {
     if (debugPlayerFactory != null) {
       return debugPlayerFactory!(attachEffects: attachEffects);
     }
-    const loadConfig = AudioLoadConfiguration(
-      androidLoadControl: AndroidLoadControl(
-        minBufferDuration: Duration(seconds: 15),
-        maxBufferDuration: Duration(seconds: 30),
-        bufferForPlaybackDuration: Duration(milliseconds: 1500),
-        bufferForPlaybackAfterRebufferDuration: Duration(seconds: 3),
-      ),
-    );
     if (attachEffects && !kIsWeb && Platform.isAndroid) {
       _androidEq ??= AndroidEqualizer();
       _androidLoudness ??= AndroidLoudnessEnhancer();
       return AudioPlayer(
-        audioLoadConfiguration: loadConfig,
+        audioLoadConfiguration: defaultLoadConfiguration,
         audioPipeline: AudioPipeline(
           androidAudioEffects: [_androidEq!, _androidLoudness!],
         ),
       );
     }
-    return AudioPlayer(audioLoadConfiguration: loadConfig);
+    return AudioPlayer(audioLoadConfiguration: defaultLoadConfiguration);
   }
 
   void _cancelPlayerSubs() {
@@ -626,9 +632,10 @@ class AudioController extends ChangeNotifier {
     this.api, {
     this.audioHandler,
     this.offlineMusic,
+    AudioStreamCache? streamCache,
     @visibleForTesting this.debugPlayerFactory,
     @visibleForTesting bool loadPreferences = true,
-  }) {
+  }) : streamCache = streamCache ?? AudioStreamCache() {
     audioHandler?.attach(this);
     player = _createAudioPlayer(attachEffects: true);
     _attachPlayerListeners(player);
@@ -924,8 +931,18 @@ class AudioController extends ChangeNotifier {
       return;
     }
 
-    final url = isAvailableOffline
-        ? Uri.file(localPath).toString()
+    final cachedStreamFile = (!isAvailableOffline && !_isVideoContainer(relPath))
+        ? await _lookupCachedAudioFile(drive, relPath)
+        : null;
+    final hasLocalFile =
+        isAvailableOffline ||
+        (cachedStreamFile != null && cachedStreamFile.existsSync());
+    final resolvedLocalPath = isAvailableOffline
+        ? localPath
+        : cachedStreamFile?.path;
+
+    final url = hasLocalFile
+        ? Uri.file(resolvedLocalPath!).toString()
         : await api.resolvePlayableStreamUrl(api.streamUrl(drive, relPath));
     if (seq != _playSeq) return;
     _currentStreamUrl = url;
@@ -990,8 +1007,8 @@ class AudioController extends ChangeNotifier {
     if (seq != _playSeq) return;
 
     try {
-      final source = isAvailableOffline
-          ? AudioSource.file(localPath, tag: item)
+      final source = hasLocalFile
+          ? AudioSource.file(resolvedLocalPath!, tag: item)
           : AudioSource.uri(
               Uri.parse(url),
               headers: api.authHeaders,
@@ -1044,6 +1061,7 @@ class AudioController extends ChangeNotifier {
         notifyListeners();
       }
       unawaited(persistState(syncRemote: autoPlay));
+      unawaited(_prefetchNextTrack(seq));
     } catch (e) {
       if (isAvailableOffline) {
         isLoading = false;
@@ -1705,6 +1723,62 @@ class AudioController extends ChangeNotifier {
     );
   }
 
+  String _cacheKeyForTrack(String drive, String relPath) {
+    final streamUri = Uri.parse(api.streamUrl(drive, relPath));
+    final qualityTag = streamUri.queryParameters['quality'] ?? 'original';
+    return AudioStreamCache.buildKey(
+      serverId: api.savedServerId,
+      drive: drive,
+      relPath: relPath,
+      qualityTag: qualityTag,
+    );
+  }
+
+  Future<File?> _lookupCachedAudioFile(String drive, String relPath) async {
+    if (kIsWeb || drive.isEmpty || relPath.isEmpty) return null;
+    if (debugPlayerFactory != null && streamCache.cacheDirOverride == null) {
+      return null;
+    }
+    try {
+      return await streamCache.getCachedFile(_cacheKeyForTrack(drive, relPath));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _prefetchNextTrack(int seq) async {
+    if (kIsWeb || _disposed || seq != _playSeq) return;
+    if (debugPlayerFactory != null && streamCache.cacheDirOverride == null) {
+      return;
+    }
+    final nextIdx = _peekNextIndex();
+    if (nextIdx == null || nextIdx < 0 || nextIdx >= queue.length) return;
+    final track = queue[nextIdx];
+    final tid = (track['id'] as num?)?.toInt();
+    final drive = track['drive']?.toString() ?? '';
+    final relPath = track['rel_path']?.toString() ?? '';
+    if (drive.isEmpty || relPath.isEmpty || _isVideoContainer(relPath)) return;
+    if (track['available'] == false) return;
+    if (tid != null && tid > 0 && offlineMusic != null) {
+      final offPath = offlineMusic!.localAudioPath(
+        tid,
+        expectedRelPath: relPath,
+        expectedFileHash: track['file_hash']?.toString(),
+      );
+      if (offPath != null && File(offPath).existsSync()) return;
+    }
+    final key = _cacheKeyForTrack(drive, relPath);
+    final rawUri = Uri.parse(api.streamUrl(drive, relPath));
+    await streamCache.downloadAndCache(
+      key,
+      rawUri,
+      client: api.httpClient,
+      headers: api.authHeaders,
+      signedHeadersProvider: (m, u) => api.buildSignedHeaders(m, u),
+      isCancelled: () => _disposed || seq != _playSeq,
+    );
+  }
+
   Future<AudioSource?> _buildAudioSourceForTrack(
     Map<String, dynamic> track,
   ) async {
@@ -1724,6 +1798,12 @@ class AudioController extends ChangeNotifier {
     final item = await _mediaItemForTrack(track);
     if (isOffline) {
       return AudioSource.file(localPath, tag: item);
+    }
+    if (!_isVideoContainer(relPath)) {
+      final cachedFile = await _lookupCachedAudioFile(drive, relPath);
+      if (cachedFile != null && cachedFile.existsSync()) {
+        return AudioSource.file(cachedFile.path, tag: item);
+      }
     }
     final url = await api.resolvePlayableStreamUrl(
       api.streamUrl(drive, relPath),

@@ -287,12 +287,15 @@ class CloudApiClient {
   );
 
   @visibleForTesting
-  SignedHttpFileService createSignedFileService({int maxConcurrent = 6}) =>
+  SignedHttpFileService createSignedFileService({int maxConcurrent = 3}) =>
       SignedHttpFileService(this, maxConcurrent: maxConcurrent);
 
   http.Client _buildPinnedClient() {
     if (kIsWeb) return http.Client();
-    final io = HttpClient();
+    final io = HttpClient()
+      ..idleTimeout = const Duration(seconds: 45)
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..maxConnectionsPerHost = 6;
     io.badCertificateCallback = (X509Certificate cert, String host, int port) {
       final expected = savedCertSha256.trim().toUpperCase();
       if (expected.isEmpty) return false;
@@ -505,7 +508,13 @@ class CloudApiClient {
     String certSha256 = '',
     int? profileId,
     String profileName = '',
+    String tailcatAddress = '',
+    int? pairedDeviceId,
   }) async {
+    // A re-pair must retire the old native connection before the new secrets
+    // are stored, so a failed/new pairing cannot keep a stale endpoint alive.
+    await endpointManager.tailcatForwarder.stop();
+    await endpointManager.saveConfig(tailcatAddressValue: '');
     final serverChanged =
         serverId.isNotEmpty &&
         savedServerId.isNotEmpty &&
@@ -532,12 +541,23 @@ class CloudApiClient {
       syncKeyValue: syncKey.isNotEmpty ? syncKey : null,
       serverId: serverId,
       tlsFingerprint: certSha256,
+      tailcatAddressValue: tailcatAddress,
     );
     await saveToken(token);
     if (serverId.isNotEmpty) {
       await saveServerId(serverId);
     } else {
       await saveServerId('');
+    }
+    if (pairedDeviceId != null && pairedDeviceId > 0) {
+      deviceId = pairedDeviceId;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setInt(_deviceIdPrefKey, pairedDeviceId);
+        hardwareKeyRegistered =
+            prefs.getBool(_hwKeyPrefKey(savedServerId, pairedDeviceId)) ??
+            false;
+      } catch (_) {}
     }
     await saveDeviceRole(role);
     if (profileId != null && profileId > 0) {
@@ -565,6 +585,7 @@ class CloudApiClient {
     final prevToken = apiToken;
     final prevLocal = endpointManager.localBaseUrl;
     final prevRemote = endpointManager.remoteBaseUrl;
+    final prevTailcat = endpointManager.tailcatAddress;
     final prevPointer = endpointManager.syncPointerUrl;
     final prevSyncKey = endpointManager.syncKey;
     final prevServerId = savedServerId;
@@ -583,6 +604,8 @@ class CloudApiClient {
         token: parsed.token,
         serverId: parsed.serverId,
         certSha256: parsed.tlsFingerprint,
+        tailcatAddress: parsed.tailcatAddress,
+        pairedDeviceId: parsed.deviceId,
       );
       if (endpointManager.routeMode == RouteMode.offline) {
         throw const PairingTokenException(
@@ -601,6 +624,7 @@ class CloudApiClient {
         syncKeyValue: prevSyncKey.isNotEmpty ? prevSyncKey : null,
         serverId: prevServerId,
         tlsFingerprint: prevCert,
+        tailcatAddressValue: prevTailcat,
       );
       await saveToken(prevToken);
       await saveServerId(prevServerId);
@@ -860,6 +884,18 @@ class CloudApiClient {
     } catch (_) {}
   }
 
+  Future<Map<String, String>> buildSignedHeaders(
+    String method,
+    Uri uri, {
+    Object? body,
+    int? streamingMultipartLength,
+  }) => _buildSignedHeaders(
+    method,
+    uri,
+    body: body,
+    streamingMultipartLength: streamingMultipartLength,
+  );
+
   Future<Map<String, String>> _buildSignedHeaders(
     String method,
     Uri uri, {
@@ -1000,7 +1036,11 @@ class CloudApiClient {
         final mayFailover = _isUploadUri(originalUri)
             ? await _canFailoverUpload()
             : endpointManager.canFailover;
-        if (!transportFailure || networkRetryUsed || !mayFailover) rethrow;
+        if (!transportFailure || networkRetryUsed) rethrow;
+        if (!mayFailover) {
+          await endpointManager.refreshRoute(force: true);
+          rethrow;
+        }
         final previousBase = baseUrl;
         await endpointManager.refreshRoute(force: true);
         if (baseUrl.isEmpty || baseUrl == previousBase) rethrow;
@@ -1258,8 +1298,31 @@ class CloudApiClient {
   String photoThumbUrl(int id) => _mediaUrl('/api/photos/$id/thumb');
   String photoFullUrl(int id) => _mediaUrl('/api/photos/$id/full');
   String musicCoverUrl(int id) => _mediaUrl('/api/music/cover/$id');
-  String streamUrl(String drive, String path) =>
-      _mediaUrl('/api/stream', {'drive': drive, 'path': path});
+  bool audioBandwidthSaverOnOnline = true;
+
+  bool _shouldUseAudioBandwidthSaver(String path) {
+    if (!audioBandwidthSaverOnOnline ||
+        endpointManager.routeMode != RouteMode.online) {
+      return false;
+    }
+    final low = path.toLowerCase();
+    return low.endsWith('.flac') ||
+        low.endsWith('.wav') ||
+        low.endsWith('.aiff') ||
+        low.endsWith('.aif') ||
+        low.endsWith('.alac') ||
+        low.endsWith('.ape') ||
+        low.endsWith('.wv');
+  }
+
+  String streamUrl(String drive, String path, {bool? bandwidthSaver}) {
+    final useSaver = bandwidthSaver ?? _shouldUseAudioBandwidthSaver(path);
+    return _mediaUrl('/api/stream', {
+      'drive': drive,
+      'path': path,
+      if (useSaver) 'quality': 'saver',
+    });
+  }
 
   Future<List<dynamic>> getStorage() async {
     await pingServer();
@@ -3354,6 +3417,7 @@ class CloudApiClient {
   }
 
   Future<void> unpairAndClearCache() async {
+    await endpointManager.tailcatForwarder.stop();
     if (!kIsWeb && Platform.isAndroid && deviceId != null) {
       try {
         await _keystoreChannel.invokeMethod('deleteDeviceKeypair', {
@@ -3375,6 +3439,7 @@ class CloudApiClient {
       remoteUrl: '',
       pointerUrl: '',
       syncKeyValue: '',
+      tailcatAddressValue: '',
     );
     await saveDeviceRole('admin');
     await _saveProfileMeta(id: 1, name: 'Owner', color: '#4F46E5', owner: true);
@@ -3391,12 +3456,17 @@ class SignedHttpFileService extends FileService {
   int _inFlight = 0;
   final Queue<Completer<void>> _waiters = Queue();
 
-  SignedHttpFileService(this._api, {this.maxConcurrent = 6}) {
+  SignedHttpFileService(this._api, {this.maxConcurrent = 3}) {
     concurrentFetches = maxConcurrent;
   }
 
+  int get _effectiveConcurrency =>
+      _api.endpointManager.routeMode == RouteMode.online
+      ? (maxConcurrent < 2 ? maxConcurrent : 2)
+      : maxConcurrent;
+
   Future<void> _acquire() async {
-    if (_inFlight < maxConcurrent) {
+    if (_inFlight < _effectiveConcurrency) {
       _inFlight++;
       return;
     }

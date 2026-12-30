@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:local_cloud_app/services/api_client.dart';
 import 'package:local_cloud_app/services/endpoint_manager.dart';
+import 'package:local_cloud_app/services/tailcat_bridge.dart';
 import 'package:local_cloud_app/widgets/auth_network_image.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -76,19 +77,21 @@ void main() {
 
   test('SignedHttpFileService routes to activeBaseUrl on switch while AuthNetworkImage keeps host-independent cacheKey', () async {
     final requestedUris = <Uri>[];
+    final forwarder = MockTailcatForwarder(port: 43205);
     final em = EndpointManager(
       localBaseUrl: 'http://192.168.137.1:8000',
-      remoteBaseUrl: 'https://cloud.example.com',
+      tailcatForwarder: forwarder,
       expectedServerId: 'srv-cache-1',
       isOnWifiFn: () async => false,
       unbindNetworkFn: () async {},
       clientFactory: () => MockClient((req) async {
-        if (req.url.toString() == 'https://cloud.example.com/api/health') {
+        if (req.url.toString() == 'http://127.0.0.1:43205/api/health') {
           return http.Response(jsonEncode({'ok': true, 'server_id': 'srv-cache-1'}), 200);
         }
         return http.Response('err', 500);
       }),
     );
+    await em.saveConfig(tailcatAddressValue: 'tcCACHE1111111111111111111111111111111111111');
 
     final api = CloudApiClient(apiToken: 'tok_img_2', endpointManager: em);
     api.savedServerId = 'srv-cache-1';
@@ -103,7 +106,7 @@ void main() {
     final lanUrl = api.musicCoverUrl(42);
     final lanKey = AuthNetworkImage.cacheKeyForUrl(lanUrl, serverId: api.savedServerId);
 
-    // Switch route from LAN -> Online
+    // Switch route from LAN -> Online (Tailcat)
     expect(await em.refreshRoute(force: true), RouteMode.online);
     final onlineUrl = api.musicCoverUrl(42);
     final onlineKey = AuthNetworkImage.cacheKeyForUrl(onlineUrl, serverId: api.savedServerId);
@@ -111,13 +114,13 @@ void main() {
     expect(lanKey, 'nodecloud:srv-cache-1:/api/music/cover/42');
     expect(onlineKey, lanKey);
 
-    // Fetching the old stale LAN URL through SignedHttpFileService resolves to live Online URL
+    // Fetching the old stale LAN URL through SignedHttpFileService resolves to live Tailcat URL
     final fs = api.createSignedFileService();
     final res = await fs.get(lanUrl);
     await res.content.drain<void>();
 
     expect(requestedUris, hasLength(1));
-    expect(requestedUris.first.toString(), 'https://cloud.example.com/api/music/cover/42');
+    expect(requestedUris.first.toString(), 'http://127.0.0.1:43205/api/music/cover/42');
     em.dispose();
   });
 

@@ -44,6 +44,7 @@ class _DownloaderScreenState extends State<DownloaderScreen>
   final Set<String> _notifiedDone = {};
   Timer? _pollTimer;
   bool _isForeground = true;
+  bool _pollingJobs = false;
 
   @override
   void initState() {
@@ -150,6 +151,8 @@ class _DownloaderScreenState extends State<DownloaderScreen>
   }
 
   Future<void> _loadJobs() async {
+    if (_pollingJobs) return;
+    _pollingJobs = true;
     try {
       final raw = await widget.api.getDownloadJobsStrict();
       if (!mounted) return;
@@ -190,6 +193,7 @@ class _DownloaderScreenState extends State<DownloaderScreen>
       if (!mounted) return;
       setState(() => _jobsError = 'Failed to load queue: $e');
     } finally {
+      _pollingJobs = false;
       _scheduleNextPoll();
     }
   }

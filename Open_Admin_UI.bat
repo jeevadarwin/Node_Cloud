@@ -1,2 +1,3 @@
 @echo off
-start "" "http://127.0.0.1:8000/admin"
+setlocal
+powershell -NoProfile -Command "$cfgPath = Join-Path '%~dp0' 'data\user\config.json'; $port = 8000; $tls = $true; if (Test-Path $cfgPath) { try { $c = Get-Content $cfgPath -Raw | ConvertFrom-Json; if ($c.port) { $port = [int]$c.port }; if ($null -ne $c.tls_enabled) { $tls = [bool]$c.tls_enabled } } catch {} }; $adminPort = if ($tls) { $port + 1 } else { $port }; $client = [System.Net.Sockets.TcpClient]::new(); try { $client.Connect('127.0.0.1', $adminPort); $targetPort = $adminPort } catch { $targetPort = $port } finally { $client.Dispose() }; Start-Process ('http://127.0.0.1:' + $targetPort + '/admin')"

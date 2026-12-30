@@ -48,6 +48,7 @@ from backend.services.dlna import cast_control, cast_play, discover_dlna_devices
 from backend.services.scanner import parse_series_episode, scan_all_videos
 from backend.services.scanner import classify_file, index_single_video
 from backend.services.thumbnails import probe_video_streams
+from backend.services.streaming import stream_file_range
 from backend.services.transcoder import TranscodeBusyError, transcode_manager
 from backend.services.trash import move_to_trash
 from backend.services.video_previews import get_or_start_sprite_meta, sprite_paths
@@ -620,8 +621,8 @@ async def get_video_subtitle(video_id: int, track: Optional[str] = Query(None)):
     raise HTTPException(status_code=404, detail="No subtitle found")
 
 
-@router.get("/api/videos/{video_id}/stream")
-async def stream_video(video_id: int, transcode: int = Query(0)):
+@router.api_route("/api/videos/{video_id}/stream", methods=["GET", "HEAD"])
+async def stream_video(request: Request, video_id: int, transcode: int = Query(0)):
     with _db_lock:
         conn = get_db()
         try:
@@ -673,7 +674,7 @@ async def stream_video(video_id: int, transcode: int = Query(0)):
         return StreamingResponse(iter_stream(), media_type="video/mp4")
 
     media_type = mimetypes.guess_type(target.name)[0] or "video/mp4"
-    return FileResponse(target, media_type=media_type)
+    return await stream_file_range(request, target, media_type)
 
 
 @router.delete("/api/videos/{video_id}")

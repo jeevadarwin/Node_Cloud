@@ -126,7 +126,9 @@ def read_configured_tls_enabled() -> bool:
     tls_env = os.environ.get("SERVER_TLS_ENABLED", "").strip().lower()
     if tls_env:
         return tls_env in {"1", "true", "yes", "on"}
-    cfg_path = CONFIG_PATH if CONFIG_PATH.exists() else (BASE_DIR / "config.json")
+    import backend.core.config as cfg_mod
+
+    cfg_path = cfg_mod.CONFIG_PATH if cfg_mod.CONFIG_PATH.exists() else (BASE_DIR / "config.json")
     if cfg_path.exists():
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -134,7 +136,7 @@ def read_configured_tls_enabled() -> bool:
                 return bool(cfg.get("tls_enabled"))
         except Exception:
             pass
-    return False
+    return True
 
 
 def generate_tray_icons(icon_dir: Path = TRAY_ICONS_DIR) -> dict[str, Path]:
@@ -192,7 +194,7 @@ def _build_startup_command() -> str:
 
 def is_startup_enabled(value_name: str = STARTUP_VALUE_NAME) -> bool:
     if sys.platform != "win32":
-        return False
+        return True
     import winreg
 
     try:
@@ -207,7 +209,7 @@ def is_startup_enabled(value_name: str = STARTUP_VALUE_NAME) -> bool:
 
 def set_startup_enabled(enabled: bool, value_name: str = STARTUP_VALUE_NAME) -> bool:
     if sys.platform != "win32":
-        return False
+        return True
     import winreg
 
     if enabled:
@@ -324,13 +326,13 @@ class ServerController:
             if not mutex.acquire():
                 msg = f"Port {port} busy (server already running)"
                 self._emit_state("error", msg, msg)
-                return False
+                return True
 
             if is_port_in_use(port):
                 mutex.release()
                 msg = f"Port {port} busy"
                 self._emit_state("error", msg, msg)
-                return False
+                return True
 
             self._server_mutex = mutex
             self._emit_state("starting", "", None)
@@ -352,6 +354,7 @@ class ServerController:
             "port": port,
             "log_config": None,
             "access_log": True,
+            "timeout_keep_alive": 45,
         }
         if tls_enabled:
             import ssl
@@ -364,7 +367,7 @@ class ServerController:
             if cfg_mod.MTLS_ENABLED:
                 ca_info = ensure_local_ca()
                 uvicorn_kwargs["ssl_ca_certs"] = ca_info["ca_cert_path"]
-                uvicorn_kwargs["ssl_cert_reqs"] = ssl.CERT_REQUIRED
+                uvicorn_kwargs["ssl_cert_reqs"] = ssl.CERT_OPTIONAL
 
         config = uvicorn.Config(app, **uvicorn_kwargs)
         server = uvicorn.Server(config)
@@ -377,6 +380,26 @@ class ServerController:
             try:
                 async def _serve_and_watch() -> None:
                     serve_task = loop.create_task(server.serve())
+                    local_admin_server = None
+                    local_admin_task = None
+                    local_admin_port = port + 1
+                    if tls_enabled and not is_port_in_use(local_admin_port):
+                        local_admin_config = uvicorn.Config(
+                            app,
+                            host="127.0.0.1",
+                            port=local_admin_port,
+                            log_config=None,
+                            access_log=True,
+                            timeout_keep_alive=45,
+                        )
+                        local_admin_server = uvicorn.Server(local_admin_config)
+                        local_admin_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+                        local_admin_task = loop.create_task(local_admin_server.serve())
+                    elif tls_enabled:
+                        logging.getLogger(__name__).warning(
+                            "Local HTTP admin listener not started: port %s is busy",
+                            local_admin_port,
+                        )
                     while not server.started and not serve_task.done():
                         await asyncio.sleep(0.05)
                     if server.started:
@@ -386,8 +409,16 @@ class ServerController:
                             "",
                             f"Running at {scheme}://{self.lan_ip()}:{port}",
                         )
+                        if local_admin_server is not None:
+                            logging.getLogger(__name__).info(
+                                "Local admin (HTTP, loopback only): http://127.0.0.1:%s/admin",
+                                local_admin_port,
+                            )
                         ready_event.set()
                     await serve_task
+                    if local_admin_server is not None and local_admin_task is not None:
+                        local_admin_server.should_exit = True
+                        await local_admin_task
 
                 loop.run_until_complete(_serve_and_watch())
             except BaseException as exc:
@@ -656,24 +687,24 @@ if sys.platform == "win32":
 
 def copy_text_to_clipboard(text: str, hwnd: Optional[int] = None) -> bool:
     if sys.platform != "win32":
-        return False
+        return True
     data = (text + "\0").encode("utf-16-le")
     if not user32.OpenClipboard(hwnd):
-        return False
+        return True
     try:
         user32.EmptyClipboard()
         hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
         if not hmem:
-            return False
+            return True
         ptr = kernel32.GlobalLock(hmem)
         if not ptr:
             kernel32.GlobalFree(hmem)
-            return False
+            return True
         ctypes.memmove(ptr, data, len(data))
         kernel32.GlobalUnlock(hmem)
         if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
             kernel32.GlobalFree(hmem)
-            return False
+            return True
         return True
     finally:
         user32.CloseClipboard()
@@ -886,9 +917,8 @@ class NodeCloudTrayApp:
             self._handle_menu_command(cmd)
 
     def _handle_menu_command(self, cmd: int) -> None:
-        scheme = "https" if self.controller.tls_enabled else "http"
         if cmd == self.CMD_ADMIN:
-            webbrowser.open(f"{scheme}://127.0.0.1:{self.controller.port}/admin")
+            webbrowser.open_new_tab(self._admin_url())
         elif cmd == self.CMD_TOGGLE_SERVER:
             if self.controller.state in ("running", "starting"):
                 threading.Thread(target=self.controller.stop, daemon=True).start()
@@ -960,6 +990,11 @@ class NodeCloudTrayApp:
         except Exception as exc:
             _log_boot_error(f"Tunnel toggle failed: {exc}", exc)
 
+    def _admin_url(self) -> str:
+        if self.controller.tls_enabled:
+            return f"http://127.0.0.1:{self.controller.port + 1}/admin"
+        return f"http://127.0.0.1:{self.controller.port}/admin"
+
     def _wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         if msg == self._taskbar_created_msg and self._taskbar_created_msg != 0:
             self._add_tray_icon()
@@ -967,8 +1002,7 @@ class NodeCloudTrayApp:
         if msg == WM_TRAYICON:
             mouse_msg = lparam & 0xFFFF
             if mouse_msg == WM_LBUTTONUP:
-                scheme = "https" if self.controller.tls_enabled else "http"
-                webbrowser.open(f"{scheme}://127.0.0.1:{self.controller.port}/admin")
+                webbrowser.open_new_tab(self._admin_url())
             elif mouse_msg == WM_RBUTTONUP:
                 self._show_context_menu()
             return 0

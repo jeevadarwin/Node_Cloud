@@ -223,29 +223,32 @@ def push_remote_url_to_sync(
         return False
 
     with _SYNC_LOCK:
-        try:
-            cur_cfg = cfg_mod.get_url_sync_config()
-            res = push_to_github_gist(
-                github_token=tok,
-                remote_url=clean_url,
-                gist_id=cur_cfg.get("gist_id", ""),
-                server_id=server_id,
-                client=client,
-            )
-            if (
-                res["gist_id"] != cur_cfg.get("gist_id")
-                or res["sync_pointer_url"] != cur_cfg.get("sync_pointer_url")
-            ):
-                cfg_mod.set_url_sync_config(
-                    gist_id=res["gist_id"],
-                    sync_pointer_url=res["sync_pointer_url"],
+        for attempt in range(3):
+            try:
+                cur_cfg = cfg_mod.get_url_sync_config()
+                res = push_to_github_gist(
+                    github_token=tok,
+                    remote_url=clean_url,
+                    gist_id=cur_cfg.get("gist_id", ""),
+                    server_id=server_id,
+                    client=client,
                 )
-            _LAST_SYNC_ERROR = ""
-            return True
-        except Exception as exc:
-            _LAST_SYNC_ERROR = redact_secret_text(str(exc))
-            _get_sync_logger().warning("Encrypted route auto-sync update failed: %s", _LAST_SYNC_ERROR)
-            return False
+                if (
+                    res["gist_id"] != cur_cfg.get("gist_id")
+                    or res["sync_pointer_url"] != cur_cfg.get("sync_pointer_url")
+                ):
+                    cfg_mod.set_url_sync_config(
+                        gist_id=res["gist_id"],
+                        sync_pointer_url=res["sync_pointer_url"],
+                    )
+                _LAST_SYNC_ERROR = ""
+                return True
+            except Exception as exc:
+                _LAST_SYNC_ERROR = redact_secret_text(str(exc))
+                if attempt < 2:
+                    time.sleep(2 ** attempt)
+        _get_sync_logger().warning("Encrypted route auto-sync update failed after retries: %s", _LAST_SYNC_ERROR)
+        return False
 
 
 def get_url_sync_status() -> dict:

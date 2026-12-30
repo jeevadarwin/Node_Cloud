@@ -15,7 +15,8 @@ class QrPairingScreen extends StatefulWidget {
 class _QrPairingScreenState extends State<QrPairingScreen> {
   final MobileScannerController _controller = MobileScannerController(
     autoStart: true,
-    detectionSpeed: DetectionSpeed.normal,
+    cameraResolution: const Size(1920, 1080),
+    detectionSpeed: DetectionSpeed.noDuplicates,
     formats: const [BarcodeFormat.qrCode],
   );
   bool _handled = false;
@@ -74,8 +75,10 @@ class _QrPairingScreenState extends State<QrPairingScreen> {
   void _consumeParsedPairing(PairingPayload parsed) {
     if (_handled || !mounted) return;
     final url = parsed.localUrl.isNotEmpty ? parsed.localUrl : parsed.remoteUrl;
-    if (url.isEmpty || parsed.token.isEmpty) {
-      setState(() => _error = 'Pairing code is missing a server URL or token');
+    if (url.isEmpty && parsed.tailcatAddress.isEmpty || parsed.token.isEmpty) {
+      setState(
+        () => _error = 'Pairing code is missing a server route or token',
+      );
       return;
     }
     _handled = true;
@@ -95,6 +98,9 @@ class _QrPairingScreenState extends State<QrPairingScreen> {
         'cert_sha256': parsed.tlsFingerprint,
       if (parsed.profileId.isNotEmpty) 'profile_id': parsed.profileId,
       if (parsed.profileName.isNotEmpty) 'profile_name': parsed.profileName,
+      if (parsed.deviceId != null) 'device_id': parsed.deviceId.toString(),
+      if (parsed.tailcatAddress.isNotEmpty)
+        'tailcat_address': parsed.tailcatAddress,
     });
   }
 
@@ -196,8 +202,12 @@ class _QrPairingScreenState extends State<QrPairingScreen> {
                       'cert_sha256': parsed.tlsFingerprint,
                     if (parsed.profileId.isNotEmpty)
                       'profile_id': parsed.profileId,
+                    if (parsed.tailcatAddress.isNotEmpty)
+                      'tailcat_address': parsed.tailcatAddress,
                     if (parsed.profileName.isNotEmpty)
                       'profile_name': parsed.profileName,
+                    if (parsed.deviceId != null)
+                      'device_id': parsed.deviceId.toString(),
                   });
                   return;
                 } catch (_) {}
@@ -365,8 +375,8 @@ class _QrPairingScreenState extends State<QrPairingScreen> {
           Center(
             child: IgnorePointer(
               child: Container(
-                width: 240,
-                height: 240,
+                width: 320,
+                height: 320,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(20),
                   border: Border.all(color: const Color(0xFF38BDF8), width: 3),
@@ -386,7 +396,7 @@ class _QrPairingScreenState extends State<QrPairingScreen> {
                 border: Border.all(color: Colors.white12),
               ),
               child: Text(
-                _error ?? 'Scan the Pairing QR from http://127.0.0.1:8000/admin, or use the top icons to pick an image / paste token.',
+                _error ?? 'Scan the Pairing QR shown in the Node Cloud admin panel on your PC, or use the top icons to pick an image / paste token.',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 12,

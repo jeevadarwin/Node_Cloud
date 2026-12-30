@@ -10,7 +10,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'sync_crypto.dart';
+import 'tailcat_bridge.dart';
 
 enum RouteMode { lan, online, offline }
 
@@ -29,6 +29,7 @@ class EndpointManager extends ChangeNotifier {
   static const _secureServerIdKey = 'nodecloud_server_id';
   static const _secureCertSha256Key = 'nodecloud_cert_sha256';
   static const _secureSyncKey = 'nodecloud_sync_key';
+  static const _secureTailcatAddressKey = 'nodecloud_tailcat_address';
   static const _secureStorage = FlutterSecureStorage();
 
   String localBaseUrl;
@@ -37,6 +38,10 @@ class EndpointManager extends ChangeNotifier {
   String syncKey;
   String expectedServerId;
   String expectedTlsFingerprint;
+  String tailcatAddress;
+  int? tailcatLocalPort;
+  final TailcatForwarder tailcatForwarder;
+  TailcatPathInfo? tailcatPathInfo;
   RoutePreference routePreference;
 
   late String _activeBaseUrl;
@@ -45,7 +50,6 @@ class EndpointManager extends ChangeNotifier {
   bool _isSwitching = false;
   Future<RouteMode>? _inFlightRefresh;
   Timer? _lanMonitorTimer;
-  DateTime? _lastPointerCheckAt;
   bool _channelInitialized = false;
 
   final http.Client Function()? clientFactory;
@@ -66,6 +70,8 @@ class EndpointManager extends ChangeNotifier {
     this.syncKey = '',
     this.expectedServerId = '',
     this.expectedTlsFingerprint = '',
+    this.tailcatAddress = '',
+    TailcatForwarder? tailcatForwarder,
     this.routePreference = RoutePreference.auto,
     this.clientFactory,
     this.isOnWifiFn,
@@ -77,18 +83,21 @@ class EndpointManager extends ChangeNotifier {
     this.lanPollInterval = const Duration(seconds: 25),
     this.pointerPollCooldown = const Duration(seconds: 15),
     this.pointerTimeout = const Duration(seconds: 4),
-  }) : localBaseUrl = _normalizeUrl(localBaseUrl) {
+  }) : localBaseUrl = _normalizeUrl(localBaseUrl),
+       tailcatForwarder = tailcatForwarder ?? createTailcatForwarder() {
     remoteBaseUrl = _normalizeUrl(remoteBaseUrl);
     syncPointerUrl = syncPointerUrl.trim();
     syncKey = syncKey.trim();
     expectedServerId = expectedServerId.trim();
     expectedTlsFingerprint = expectedTlsFingerprint.trim().toUpperCase();
-    if (this.localBaseUrl.isNotEmpty) {
+    if (routePreference == RoutePreference.onlineOnly) {
+      _activeBaseUrl = onlineBaseUrl;
+      _routeMode = onlineBaseUrl.isNotEmpty
+          ? RouteMode.online
+          : RouteMode.offline;
+    } else if (this.localBaseUrl.isNotEmpty) {
       _activeBaseUrl = this.localBaseUrl;
       _routeMode = RouteMode.lan;
-    } else if (remoteBaseUrl.isNotEmpty) {
-      _activeBaseUrl = remoteBaseUrl;
-      _routeMode = RouteMode.online;
     } else {
       _activeBaseUrl = kIsWeb ? Uri.base.origin : 'https://192.168.1.100:8000';
       _routeMode = kIsWeb ? RouteMode.lan : RouteMode.offline;
@@ -105,8 +114,26 @@ class EndpointManager extends ChangeNotifier {
       !kIsWeb &&
       routePreference == RoutePreference.auto &&
       localBaseUrl.isNotEmpty &&
-      (remoteBaseUrl.isNotEmpty ||
-          (syncPointerUrl.isNotEmpty && syncKey.isNotEmpty));
+      onlineBaseUrl.isNotEmpty;
+
+  String get onlineBaseUrl => tailcatLocalPort != null
+      ? '${expectedTlsFingerprint.trim().isNotEmpty ? 'https' : 'http'}://127.0.0.1:$tailcatLocalPort'
+      : '';
+
+  Future<TailcatPathInfo> refreshTailcatPathInfo() async {
+    if (tailcatLocalPort == null || !tailcatForwarder.available) {
+      tailcatPathInfo = const TailcatPathInfo(running: false, path: 'offline');
+      return tailcatPathInfo!;
+    }
+    try {
+      tailcatPathInfo = await tailcatForwarder.getPathInfo();
+    } catch (_) {
+      tailcatPathInfo = const TailcatPathInfo(running: true, path: 'relay');
+    }
+    return tailcatPathInfo!;
+  }
+
+  int _serverPortFromLocalUrl() => Uri.tryParse(localBaseUrl)?.port ?? 8000;
 
   static String _normalizeUrl(String url) =>
       url.trim().replaceAll(RegExp(r'/+$'), '');
@@ -205,18 +232,26 @@ class EndpointManager extends ChangeNotifier {
               .trim()
               .toUpperCase();
       syncKey = ((await _secureStorage.read(key: _secureSyncKey)) ?? '').trim();
+      tailcatAddress =
+          ((await _secureStorage.read(key: _secureTailcatAddressKey)) ?? '')
+              .trim();
     } catch (_) {}
 
-    if (routePreference == RoutePreference.onlineOnly &&
-        remoteBaseUrl.isNotEmpty) {
-      _activeBaseUrl = remoteBaseUrl;
-      _routeMode = RouteMode.online;
+    if (tailcatAddress.startsWith('tc') && tailcatForwarder.available) {
+      tailcatLocalPort = await tailcatForwarder.start(
+        tailcatAddress,
+        _serverPortFromLocalUrl(),
+      );
+    }
+
+    if (routePreference == RoutePreference.onlineOnly) {
+      _activeBaseUrl = onlineBaseUrl;
+      _routeMode = onlineBaseUrl.isNotEmpty
+          ? RouteMode.online
+          : RouteMode.offline;
     } else if (localBaseUrl.isNotEmpty) {
       _activeBaseUrl = localBaseUrl;
       _routeMode = RouteMode.lan;
-    } else if (remoteBaseUrl.isNotEmpty) {
-      _activeBaseUrl = remoteBaseUrl;
-      _routeMode = RouteMode.online;
     }
     notifyListeners();
   }
@@ -229,6 +264,7 @@ class EndpointManager extends ChangeNotifier {
     RoutePreference? preference,
     String? serverId,
     String? tlsFingerprint,
+    String? tailcatAddressValue,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     if (localUrl != null) {
@@ -267,14 +303,44 @@ class EndpointManager extends ChangeNotifier {
     if (tlsFingerprint != null) {
       expectedTlsFingerprint = tlsFingerprint.trim().toUpperCase();
     }
+    if (tailcatAddressValue != null) {
+      final nextAddress = tailcatAddressValue.trim();
+      if (nextAddress != tailcatAddress) {
+        await tailcatForwarder.stop();
+        tailcatAddress = nextAddress;
+        tailcatLocalPort = null;
+        try {
+          if (nextAddress.isEmpty) {
+            await _secureStorage.delete(key: _secureTailcatAddressKey);
+          } else {
+            await _secureStorage.write(
+              key: _secureTailcatAddressKey,
+              value: nextAddress,
+            );
+          }
+        } catch (_) {}
+        if (nextAddress.startsWith('tc') && tailcatForwarder.available) {
+          tailcatLocalPort = await tailcatForwarder.start(
+            nextAddress,
+            _serverPortFromLocalUrl(),
+          );
+          await refreshTailcatPathInfo();
+        } else {
+          tailcatPathInfo = null;
+        }
+      }
+    }
 
-    if (routePreference == RoutePreference.onlineOnly &&
-        remoteBaseUrl.isNotEmpty) {
-      _activeBaseUrl = remoteBaseUrl;
+    if (routePreference == RoutePreference.onlineOnly) {
+      _activeBaseUrl = onlineBaseUrl;
+      _routeMode = onlineBaseUrl.isEmpty ? RouteMode.offline : RouteMode.online;
+      _lastLatencyMs = null;
     } else if (localBaseUrl.isNotEmpty) {
       _activeBaseUrl = localBaseUrl;
-    } else if (remoteBaseUrl.isNotEmpty) {
-      _activeBaseUrl = remoteBaseUrl;
+      _routeMode = RouteMode.lan;
+    } else {
+      _activeBaseUrl = '';
+      _routeMode = RouteMode.offline;
     }
     notifyListeners();
   }
@@ -308,53 +374,6 @@ class EndpointManager extends ChangeNotifier {
       syncKeyValue: keyChanged ? cleanKey : null,
     );
     return remoteChanged;
-  }
-
-  Future<({bool ok, int latencyMs, String discoveredUrl})>
-  _tryDiscoverFromSyncPointer() async {
-    if (syncPointerUrl.isEmpty || syncKey.isEmpty) {
-      return (ok: false, latencyMs: 0, discoveredUrl: '');
-    }
-    final now = (nowFn ?? DateTime.now)();
-    if (_lastPointerCheckAt != null &&
-        now.difference(_lastPointerCheckAt!) < pointerPollCooldown) {
-      return (ok: false, latencyMs: 0, discoveredUrl: '');
-    }
-    _lastPointerCheckAt = now;
-
-    await _unbindNetwork();
-    final client = _makeProbeClient();
-    try {
-      final res = await client
-          .get(Uri.parse(syncPointerUrl))
-          .timeout(pointerTimeout);
-      if (res.statusCode != 200) {
-        return (ok: false, latencyMs: 0, discoveredUrl: '');
-      }
-      final rawEnv = jsonDecode(res.body);
-      if (rawEnv is! Map<String, dynamic>) {
-        return (ok: false, latencyMs: 0, discoveredUrl: '');
-      }
-      final decrypted = SyncCrypto.decryptJsonEnvelope(rawEnv, syncKey);
-      final payloadSid = (decrypted['server_id'] as String? ?? '').trim();
-      if (expectedServerId.isNotEmpty && payloadSid != expectedServerId) {
-        return (ok: false, latencyMs: 0, discoveredUrl: '');
-      }
-      final nextUrl = _normalizeUrl((decrypted['remote_url'] as String? ?? ''));
-      if (!nextUrl.toLowerCase().startsWith('https://')) {
-        return (ok: false, latencyMs: 0, discoveredUrl: '');
-      }
-      final health = await _probeHealth(nextUrl, onlineTimeout);
-      if (!health.ok) {
-        return (ok: false, latencyMs: 0, discoveredUrl: '');
-      }
-      await saveConfig(remoteUrl: nextUrl);
-      return (ok: true, latencyMs: health.latencyMs, discoveredUrl: nextUrl);
-    } catch (_) {
-      return (ok: false, latencyMs: 0, discoveredUrl: '');
-    } finally {
-      client.close();
-    }
   }
 
   Future<bool> _isOnWifi() async {
@@ -463,28 +482,23 @@ class EndpointManager extends ChangeNotifier {
     notifyListeners();
 
     try {
-      if (routePreference == RoutePreference.onlineOnly &&
-          (remoteBaseUrl.isNotEmpty ||
-              (syncPointerUrl.isNotEmpty && syncKey.isNotEmpty))) {
+      if (routePreference == RoutePreference.onlineOnly) {
         await _unbindNetwork();
-        if (remoteBaseUrl.isNotEmpty) {
-          final probe = await _probeHealth(remoteBaseUrl, onlineTimeout);
+        final onlineBase = onlineBaseUrl;
+        if (onlineBase.isNotEmpty) {
+          final probe = await _probeHealth(onlineBase, onlineTimeout);
           if (probe.ok) {
-            _activeBaseUrl = remoteBaseUrl;
+            _activeBaseUrl = onlineBase;
             _routeMode = RouteMode.online;
             _lastLatencyMs = probe.latencyMs;
+            await refreshTailcatPathInfo();
             return _routeMode;
           }
         }
-        final synced = await _tryDiscoverFromSyncPointer();
-        if (synced.ok) {
-          _activeBaseUrl = synced.discoveredUrl;
-          _routeMode = RouteMode.online;
-          _lastLatencyMs = synced.latencyMs;
-          return _routeMode;
-        }
-        if (remoteBaseUrl.isNotEmpty) {
-          _activeBaseUrl = remoteBaseUrl;
+        if (onlineBaseUrl.isNotEmpty) {
+          _activeBaseUrl = onlineBaseUrl;
+        } else {
+          _activeBaseUrl = '';
         }
         _routeMode = RouteMode.offline;
         _lastLatencyMs = null;
@@ -497,7 +511,7 @@ class EndpointManager extends ChangeNotifier {
           localBaseUrl.isNotEmpty &&
           (wifiAvailable ||
               routePreference == RoutePreference.lanOnly ||
-              remoteBaseUrl.isEmpty);
+              tailcatAddress.isEmpty);
 
       if (shouldTryLan) {
         if (wifiAvailable) {
@@ -515,25 +529,18 @@ class EndpointManager extends ChangeNotifier {
         }
       }
 
-      if (routePreference == RoutePreference.auto &&
-          (remoteBaseUrl.isNotEmpty ||
-              (syncPointerUrl.isNotEmpty && syncKey.isNotEmpty))) {
+      if (routePreference == RoutePreference.auto && onlineBaseUrl.isNotEmpty) {
         await _unbindNetwork();
-        if (remoteBaseUrl.isNotEmpty) {
-          final onlineProbe = await _probeHealth(remoteBaseUrl, onlineTimeout);
+        final onlineBase = onlineBaseUrl;
+        if (onlineBase.isNotEmpty) {
+          final onlineProbe = await _probeHealth(onlineBase, onlineTimeout);
           if (onlineProbe.ok) {
-            _activeBaseUrl = remoteBaseUrl;
+            _activeBaseUrl = onlineBase;
             _routeMode = RouteMode.online;
             _lastLatencyMs = onlineProbe.latencyMs;
+            await refreshTailcatPathInfo();
             return _routeMode;
           }
-        }
-        final synced = await _tryDiscoverFromSyncPointer();
-        if (synced.ok) {
-          _activeBaseUrl = synced.discoveredUrl;
-          _routeMode = RouteMode.online;
-          _lastLatencyMs = synced.latencyMs;
-          return _routeMode;
         }
       }
 
@@ -591,6 +598,7 @@ class EndpointManager extends ChangeNotifier {
   void dispose() {
     _lanMonitorTimer?.cancel();
     _lanMonitorTimer = null;
+    unawaited(tailcatForwarder.stop());
     super.dispose();
   }
 }

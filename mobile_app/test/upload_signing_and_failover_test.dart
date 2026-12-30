@@ -8,9 +8,12 @@ import 'package:http/testing.dart';
 
 import 'package:local_cloud_app/services/api_client.dart';
 import 'package:local_cloud_app/services/endpoint_manager.dart';
+import 'package:local_cloud_app/services/tailcat_bridge.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => SharedPreferences.setMockInitialValues({}));
 
   Future<File> makeUploadFile() async {
     final dir = await Directory.systemTemp.createTemp('nodecloud_upload_test_');
@@ -92,17 +95,19 @@ void main() {
     final file = await makeUploadFile();
     addTearDown(() async => file.parent.delete(recursive: true));
     final signedPayloads = <Uint8List>[];
+    final forwarder = MockTailcatForwarder(port: 43206);
     final endpointManager = EndpointManager(
       localBaseUrl: 'http://lan.invalid:8000',
-      remoteBaseUrl: 'https://remote.invalid',
+      tailcatForwarder: forwarder,
       isOnWifiFn: () async => false,
       clientFactory: () => MockClient((request) async {
-        if (request.url.host == 'remote.invalid') {
+        if (request.url.host == '127.0.0.1' && request.url.port == 43206) {
           return http.Response(jsonEncode(<String, Object>{'ok': true}), 200);
         }
         return http.Response('offline', 503);
       }),
     );
+    await endpointManager.saveConfig(tailcatAddressValue: 'tcUPLOAD11111111111111111111111111111111111');
     final api = CloudApiClient(endpointManager: endpointManager);
     configureDevice(api, signedPayloads);
     final requests = <http.BaseRequest>[];
@@ -120,7 +125,7 @@ void main() {
     expect(requests, hasLength(2));
     expect(requests.map((request) => request.url.host), <String>[
       'lan.invalid',
-      'remote.invalid',
+      '127.0.0.1',
     ]);
     expect(signedPayloads, hasLength(2));
     expect(signedPayloads[0], isNot(signedPayloads[1]));
@@ -132,17 +137,19 @@ void main() {
 
   test('chunk upload signs raw bytes and retries on a new route with fresh signature', () async {
     final signedPayloads = <Uint8List>[];
+    final forwarder = MockTailcatForwarder(port: 43207);
     final endpointManager = EndpointManager(
       localBaseUrl: 'http://lan.invalid:8000',
-      remoteBaseUrl: 'https://remote.invalid',
+      tailcatForwarder: forwarder,
       isOnWifiFn: () async => false,
       clientFactory: () => MockClient((request) async {
-        if (request.url.host == 'remote.invalid') {
+        if (request.url.host == '127.0.0.1' && request.url.port == 43207) {
           return http.Response(jsonEncode(<String, Object>{'ok': true}), 200);
         }
         return http.Response('offline', 503);
       }),
     );
+    await endpointManager.saveConfig(tailcatAddressValue: 'tcUPLOAD22222222222222222222222222222222222');
     final api = CloudApiClient(endpointManager: endpointManager);
     configureDevice(api, signedPayloads);
     var uploadCalls = 0;
@@ -165,7 +172,7 @@ void main() {
     expect(result['received_bytes'], 4);
     expect(urls.map((uri) => uri.host), <String>[
       'lan.invalid',
-      'remote.invalid',
+      '127.0.0.1',
     ]);
     expect(requests, hasLength(2));
     for (final request in requests) {

@@ -239,7 +239,7 @@ Future<void> showServerConfigDialog({
               labelText: promptReason != null && tokenCtrl.text.isNotEmpty
                   ? 'Saved Device API Token'
                   : 'Device API Token (Pair via Admin QR)',
-              hintText: 'Paste token from 127.0.0.1:8000/admin',
+              hintText: 'Paste the full pairing token from your PC admin panel',
               helperText: promptReason != null && tokenCtrl.text.isNotEmpty
                   ? 'Use Scan Pairing QR to refresh this saved token.'
                   : null,
@@ -269,12 +269,13 @@ Future<void> showServerConfigDialog({
                     scanned['tls_fingerprint'] ?? scanned['cert_sha256'] ?? '',
                 profileId: int.tryParse(scanned['profile_id'] ?? ''),
                 profileName: scanned['profile_name'] ?? '',
+                tailcatAddress: scanned['tailcat_address'] ?? '',
+                pairedDeviceId: int.tryParse(scanned['device_id'] ?? ''),
               );
+              await api.ensureAndRegisterHardwareKey();
+              await api.fetchAuthMe();
               try {
                 await api.getStorage();
-                try {
-                  await api.fetchAuthMe();
-                } catch (_) {}
                 navigator.pop(false);
                 await onSaved();
                 messenger.showSnackBar(

@@ -33,6 +33,7 @@ from backend.services.search_index import (
     upsert_document_index,
     upsert_folder_index,
 )
+from backend.services.streaming import should_transcode_audio_saver, stream_audio_saver, stream_file_range
 from backend.services.trash import move_to_trash
 from backend.services.uploads import (
     HashMismatchError,
@@ -461,15 +462,34 @@ async def download_file(request: Request, drive: str = Query(...), path: str = Q
     return FileResponse(path=target, filename=target.name, content_disposition_type="attachment")
 
 
-@router.get("/api/stream")
-async def stream_file(request: Request, drive: str = Query(...), path: str = Query(...)):
+@router.api_route("/api/stream", methods=["GET", "HEAD"])
+async def stream_file(
+    request: Request,
+    drive: str = Query(...),
+    path: str = Query(...),
+    quality: str = Query("original"),
+    bitrate: str = Query("128k"),
+    codec: str = Query("mp3"),
+):
     _, target = resolve_safe_path(drive, path)
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
 
+    if (
+        request.method.upper() == "GET"
+        and quality.strip().lower() == "saver"
+        and classify_file(target) == "audio"
+        and not (request.headers.get("range") or "").strip()
+    ):
+        file_size = target.stat().st_size
+        if should_transcode_audio_saver(target, file_size):
+            transcoded = stream_audio_saver(target, bitrate=bitrate, codec=codec)
+            if transcoded is not None:
+                return transcoded
+
     ext = target.suffix.lower()
     media_type = AUDIO_MIME_TYPES.get(ext) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-    return FileResponse(path=target, media_type=media_type)
+    return await stream_file_range(request, target, media_type)
 
 
 @router.delete("/api/files")

@@ -27,7 +27,6 @@ from backend.core.auth import (
     mint_device_token,
     revoke_device_token,
     rotate_all_tokens,
-    set_cloudflared_token,
 )
 from backend.core.config import (
     BASE_DIR,
@@ -229,6 +228,10 @@ class OnlineToggleRequest(BaseModel):
     enabled: bool
 
 
+class TailcatRotateRequest(BaseModel):
+    confirm: bool = False
+
+
 class OnlineSyncConfigRequest(BaseModel):
     github_token: Optional[str] = None
     clear: bool = False
@@ -304,6 +307,7 @@ async def admin_set_network_mode(payload: NetworkModeRequest, request: Request):
 
 @router.patch("/api/admin/network", dependencies=[Depends(_require_localhost)])
 async def admin_update_remote_network(payload: RemoteSecurityConfigRequest, request: Request):
+    previous_remote_url = cfg_mod.REMOTE_URL
     try:
         res = set_network_security_config(
             remote_url=payload.remote_url,
@@ -316,6 +320,17 @@ async def admin_update_remote_network(payload: RemoteSecurityConfigRequest, requ
 
     if res["mtls_enabled"]:
         ensure_local_ca()
+
+    # Keep already-paired phones in sync when the owner changes the stable URL.
+    if res["remote_url"] and res["remote_url"] != previous_remote_url:
+        from backend.services.url_sync import push_remote_url_to_sync
+
+        threading.Thread(
+            target=push_remote_url_to_sync,
+            args=(res["remote_url"],),
+            kwargs={"server_id": get_server_identity()["server_id"]},
+            daemon=True,
+        ).start()
 
     record_audit(
         "network_security_changed",
@@ -333,6 +348,13 @@ async def admin_tunnel_status():
 
 @router.post("/api/admin/tunnel/config", dependencies=[Depends(_require_localhost)])
 async def admin_tunnel_config(payload: TunnelConfigRequest, request: Request):
+    effective_provider = payload.provider or cfg_mod.get_tunnel_config().get(
+        "provider", "none"
+    )
+    if effective_provider not in {"none", "tailcat"}:
+        raise HTTPException(status_code=400, detail="Only Tailcat and LAN connections are supported")
+    if payload.cloudflared_token is not None:
+        raise HTTPException(status_code=400, detail="Cloudflare tunnel settings are no longer supported")
     try:
         cfg = set_tunnel_config(
             provider=payload.provider,
@@ -343,9 +365,6 @@ async def admin_tunnel_config(payload: TunnelConfigRequest, request: Request):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-
-    if payload.cloudflared_token is not None:
-        set_cloudflared_token(payload.cloudflared_token)
 
     record_audit(
         "tunnel_config_changed",
@@ -358,10 +377,10 @@ async def admin_tunnel_config(payload: TunnelConfigRequest, request: Request):
 
 @router.post("/api/admin/tunnel/start", dependencies=[Depends(_require_localhost)])
 async def admin_tunnel_start(request: Request):
+    if cfg_mod.get_tunnel_config().get("provider") != "tailcat":
+        raise HTTPException(status_code=400, detail="Enable Tailcat Online Access first")
     st = await asyncio.to_thread(tunnel_manager.start)
-    if st["provider"] == "none":
-        raise HTTPException(status_code=400, detail="Select a tunnel provider first")
-    if st["provider"] in {"cloudflared", "rathole"} and not st["running"]:
+    if not st["running"]:
         record_audit(
             "tunnel_start_failed",
             target=st["provider"],
@@ -383,15 +402,25 @@ async def admin_tunnel_stop(request: Request):
 @router.post("/api/admin/online/toggle", dependencies=[Depends(_require_localhost)])
 async def admin_online_toggle(payload: OnlineToggleRequest, request: Request):
     if payload.enabled:
+        # Online Access is backed exclusively by Tailcat. Migrating the saved
+        # provider here also prevents an old Cloudflare/Rathole setting from
+        # being relaunched by the admin switch.
+        provider = "tailcat"
         set_tunnel_config(
-            provider="cloudflared",
+            provider=provider,
+            binary_path="",
+            rathole_config_path="",
             auto_start=True,
             cfg_path=CONFIG_PATH,
         )
-        st = await asyncio.to_thread(tunnel_manager.start_online_one_click)
+        st = await asyncio.to_thread(tunnel_manager.start)
+        if not st.get("running") and st.get("status") not in {"starting", "installing"}:
+            detail = st.get("last_error") or "Tailcat could not start"
+            record_audit("online_access_start_failed", target="tailcat", details=detail, request=request)
+            raise HTTPException(status_code=400, detail=detail)
         record_audit(
             "online_access_enabled",
-            target="cloudflared",
+            target=provider,
             details=f"status={st.get('status')}",
             request=request,
         )
@@ -400,6 +429,15 @@ async def admin_online_toggle(payload: OnlineToggleRequest, request: Request):
     set_tunnel_config(auto_start=False, cfg_path=CONFIG_PATH)
     st = await asyncio.to_thread(tunnel_manager.stop)
     record_audit("online_access_disabled", target=st.get("provider", "none"), request=request)
+    return st
+
+
+@router.post("/api/admin/tunnel/tailcat/rotate", dependencies=[Depends(_require_localhost)])
+async def admin_rotate_tailcat_identity(payload: TailcatRotateRequest, request: Request):
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="Confirm Tailcat identity rotation first")
+    st = await asyncio.to_thread(tunnel_manager.rotate_tailcat_identity)
+    record_audit("tailcat_identity_rotated", target="tailcat", request=request)
     return st
 
 
@@ -638,9 +676,18 @@ def encode_pairing_token(payload: dict) -> str:
         "i": str(payload.get("profile_id") or ""),
         "n": str(payload.get("profile_name") or ""),
     }
+    try:
+        device_id = int(payload.get("device_id") or 0)
+    except (TypeError, ValueError):
+        device_id = 0
+    if device_id > 0:
+        compact["di"] = device_id
     remote = str(payload.get("remote_url") or "").strip()
     if remote:
         compact["r"] = remote
+    tailcat_address = str(payload.get("tc") or payload.get("tailcat_address") or "").strip()
+    if tailcat_address.startswith("tc"):
+        compact["tc"] = tailcat_address
     sync_ptr = str(payload.get("sync_pointer_url") or "").strip()
     if sync_ptr:
         compact["p"] = sync_ptr
@@ -694,6 +741,7 @@ async def admin_pair_device(payload: PairDeviceRequest, request: Request):
     tls_fp = cert_info["cert_sha256"] if cert_info else None
     payload_obj: dict = {
         "server_id": ident["server_id"],
+        "device_id": int(device_rec["id"]),
         "local_url": local_url,
         "url": local_url,
         "tls_fingerprint": tls_fp,
@@ -704,6 +752,7 @@ async def admin_pair_device(payload: PairDeviceRequest, request: Request):
         "profile_name": target_profile["name"],
         "sync_key": get_sync_key(),
     }
+    tailcat_address = tunnel_manager.pairing_tailcat_address()
     if cfg_mod.REMOTE_URL:
         payload_obj["remote_url"] = cfg_mod.REMOTE_URL
     sync_ptr = cfg_mod.get_url_sync_config().get("sync_pointer_url", "")
@@ -712,7 +761,7 @@ async def admin_pair_device(payload: PairDeviceRequest, request: Request):
     if tls_fp:
         payload_obj["cert_sha256"] = tls_fp
     qr_payload = json.dumps(payload_obj, separators=(",", ":"))
-    pairing_token = encode_pairing_token(payload_obj)
+    pairing_token = encode_pairing_token({**payload_obj, "tc": tailcat_address})
     svg = _build_qr_svg(pairing_token)
     record_audit(
         "device_paired",

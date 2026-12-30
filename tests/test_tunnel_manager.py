@@ -129,8 +129,9 @@ def test_tunnel_token_stored_in_secret_and_never_leaked(isolated_env, tmp_path: 
     # Non-localhost access to tunnel endpoints is strictly forbidden
     assert remote_client.get("/api/admin/tunnel/status").status_code == 403
 
+    # Legacy Cloudflare tunnel config is rejected cleanly in favor of Tailcat
     super_secret = "eyJhIjoiOTk5ODg4Nzc3In0.SUPER_SECRET_CF_TOKEN_ABC123"
-    res = local_client.post(
+    rejected = local_client.post(
         "/api/admin/tunnel/config",
         json={
             "provider": "cloudflared",
@@ -139,44 +140,74 @@ def test_tunnel_token_stored_in_secret_and_never_leaked(isolated_env, tmp_path: 
             "cloudflared_token": super_secret,
         },
     )
+    assert rejected.status_code == 400
+
+    # Tailcat secrets persist only in server_secret.json (DPAPI-protected on Windows) and never in config.json or status
+    auth_mod.set_tailcat_identity("nodekey:secret-priv", "privkey:secret-psk", "tc" + "Z" * 44)
+    res = local_client.post(
+        "/api/admin/tunnel/config",
+        json={"provider": "tailcat", "auto_start": False},
+    )
     assert res.status_code == 200
     body = res.json()
-    assert body["has_cloudflared_token"] is True
-    assert super_secret not in json.dumps(body)
+    assert body["provider"] == "tailcat"
+    assert "secret-priv" not in json.dumps(body)
+    assert "secret-psk" not in json.dumps(body)
 
-    # Verify secret lives in server_secret.json (DPAPI-protected on Windows) and NOT in config.json
     cfg_raw = isolated_env["cfg_path"].read_text(encoding="utf-8")
     secret_raw = isolated_env["secret_path"].read_text(encoding="utf-8")
     secret_data = json.loads(secret_raw)
-    assert super_secret not in cfg_raw
-    assert secret_data.get("cloudflared_token")
+    assert "secret-priv" not in cfg_raw
+    assert secret_data.get("tailcat_private_key")
     if sys.platform == "win32" and os.environ.get("SERVER_DISABLE_DPAPI") != "1":
-        assert secret_data["cloudflared_token"].startswith("dpapi:")
-        assert super_secret not in secret_raw
+        assert secret_data["tailcat_private_key"].startswith("dpapi:")
+        assert "secret-priv" not in secret_raw
     else:
-        assert super_secret in secret_raw
-    assert auth_mod.get_cloudflared_token() == super_secret
+        assert "secret-priv" in secret_raw
+    assert auth_mod.get_tailcat_identity()[0] == "nodekey:secret-priv"
 
-    # GET /api/admin/tunnel/status and /api/admin/overview must never leak the token
+    # GET /api/admin/tunnel/status must never leak private keys
     st_res = local_client.get("/api/admin/tunnel/status")
     assert st_res.status_code == 200
-    assert super_secret not in st_res.text
-    assert st_res.json()["has_cloudflared_token"] is True
+    assert "secret-priv" not in st_res.text
+    assert "secret-psk" not in st_res.text
 
     ov_res = local_client.get("/api/admin/overview")
     assert ov_res.status_code == 200
     assert super_secret not in ov_res.text
 
-    # Redaction scrubs any accidental log inclusion
-    assert super_secret not in auth_mod.redact_secret_text(f"token={super_secret}")
+    # Redaction scrubs any accidental log inclusion of Tailcat secrets and query tokens
+    redacted = auth_mod.redact_secret_text(
+        "key=nodekey:secret-priv psk=privkey:secret-psk addr=tc" + "Z" * 44 + f" ?token={super_secret}"
+    )
+    assert "nodekey:secret-priv" not in redacted
+    assert "privkey:secret-psk" not in redacted
+    assert ("tc" + "Z" * 44) not in redacted
+    assert super_secret not in redacted
 
-    # Named tunnel passes TUNNEL_TOKEN via env rather than CLI args
+    # Tailcat sidecar passes private identity via stdin rather than CLI args
+    tc_bin = isolated_env["tmp_path"] / "bin" / ("tailcat-sidecar.exe" if sys.platform == "win32" else "tailcat-sidecar")
+    tc_bin.parent.mkdir(parents=True, exist_ok=True)
+    tc_bin.write_text("stub", encoding="utf-8")
+
+    class _FakeTailcatProc(_FakeProc):
+        def __init__(self):
+            super().__init__(stderr_lines=[])
+            self.stdin_buf = io.StringIO()
+            self.stdin = self.stdin_buf
+            self.stdout = io.StringIO(json.dumps({"type": "ready", "address": "tc" + "Z" * 44}) + "\n")
+
+        @property
+        def written_stdin(self) -> str:
+            return self.stdin_buf.getvalue()
+
     captured: dict = {}
-    fake_proc = _FakeProc(stderr_lines=[])
+    fake_proc = _FakeTailcatProc()
     mgr = TunnelManager(popen_factory=lambda cmd, **kw: (captured.update({"cmd": cmd, "kw": kw}) or fake_proc))
     try:
-        mgr.start()
-        assert super_secret not in " ".join(captured["cmd"])
-        assert captured["kw"]["env"].get("TUNNEL_TOKEN") == super_secret
+        st = mgr.start()
+        assert st["running"] is True
+        assert "secret-priv" not in " ".join(captured["cmd"])
+        assert "secret-psk" not in " ".join(captured["cmd"])
     finally:
         mgr.stop()

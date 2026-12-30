@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:local_cloud_app/services/api_client.dart';
 import 'package:local_cloud_app/services/endpoint_manager.dart';
+import 'package:local_cloud_app/services/tailcat_bridge.dart';
 import 'package:local_cloud_app/services/transfer_queue.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -63,9 +64,10 @@ void main() {
         await req.response.close();
       });
 
+      final forwarder = MockTailcatForwarder(port: remoteServer.port);
       final em = EndpointManager(
         localBaseUrl: 'http://127.0.0.1:$deadPort',
-        remoteBaseUrl: 'http://127.0.0.1:${remoteServer.port}',
+        tailcatForwarder: forwarder,
         expectedServerId: 'srv-handoff-1',
         lanTimeout: const Duration(milliseconds: 250),
         onlineTimeout: const Duration(milliseconds: 1000),
@@ -74,6 +76,7 @@ void main() {
         unbindNetworkFn: () async {},
         clientFactory: () => http.Client(),
       );
+      await em.saveConfig(tailcatAddressValue: 'tcHANDOFF1111111111111111111111111111111111');
       final api = CloudApiClient(apiToken: 'tok_proxy_test', endpointManager: em);
       api.debugSetHttpClient(http.Client());
 
@@ -107,6 +110,16 @@ void main() {
             m3u8Resp.body,
             contains('/proxy?p=%2Fapi%2Fvideos%2F7%2Ftranscode%2Fv0_index.m3u8'),
           );
+
+          // Verify persistent http.Client reuse across multiple proxied Range requests
+          final initialClient = api.httpClient;
+          final r2 = http.Request('GET', parsedProxy);
+          r2.headers[HttpHeaders.rangeHeader] = 'bytes=1024-2047';
+          final s2 = await rawClient.send(r2);
+          final b2 = await s2.stream.toBytes();
+          expect(s2.statusCode, 206);
+          expect(b2, payload.sublist(1024, 2048));
+          expect(identical(api.httpClient, initialClient), isTrue);
         } finally {
           rawClient.close();
         }
@@ -125,10 +138,12 @@ void main() {
 
     bool remoteUp = false;
     final uploadedHosts = <String>[];
+    final forwarder = MockTailcatForwarder(port: 43208);
 
     final em = EndpointManager(
       localBaseUrl: 'https://192.168.137.1:8000',
-      remoteBaseUrl: 'https://nodecloud.example.com',
+      tailcatForwarder: forwarder,
+      expectedTlsFingerprint: 'AA' * 32,
       expectedServerId: 'srv-1',
       lanPollInterval: const Duration(hours: 1),
       isOnWifiFn: () async => true,
@@ -138,12 +153,13 @@ void main() {
         if (req.url.host == '192.168.137.1') {
           throw const SocketException('Hotspot offline');
         }
-        if (req.url.host == 'nodecloud.example.com' && remoteUp) {
+        if (req.url.host == '127.0.0.1' && req.url.port == 43208 && remoteUp) {
           return http.Response(jsonEncode({'ok': true, 'server_id': 'srv-1'}), 200);
         }
         throw const SocketException('Remote not ready yet');
       }),
     );
+    await em.saveConfig(tailcatAddressValue: 'tcHANDOFF2222222222222222222222222222222222');
 
     final api = CloudApiClient(apiToken: 'tok_tq', endpointManager: em);
     api.debugSetHttpClient(MockClient((req) async {
@@ -153,8 +169,8 @@ void main() {
       if (req.url.host == '192.168.137.1') {
         throw const SocketException('Hotspot down');
       }
-      if (req.url.host == 'nodecloud.example.com') {
-        uploadedHosts.add(req.url.host);
+      if (req.url.host == '127.0.0.1' && req.url.port == 43208) {
+        uploadedHosts.add('${req.url.host}:${req.url.port}');
         if (req.url.path == '/api/uploads/init') {
           return http.Response(
             jsonEncode({
@@ -214,7 +230,7 @@ void main() {
       expect(queue.tasks, isEmpty);
       expect(queue.history, hasLength(1));
       expect(queue.history.first.status, 'completed');
-      expect(uploadedHosts, contains('nodecloud.example.com'));
+      expect(uploadedHosts, contains('127.0.0.1:43208'));
     } finally {
       queue.dispose();
       em.dispose();
@@ -229,21 +245,24 @@ void main() {
     final sampleFile = File('${tempDir.path}/wifi_only.bin')
       ..writeAsBytesSync(List<int>.filled(2048, 66));
 
+    final forwarder = MockTailcatForwarder(port: 43209);
     final em = EndpointManager(
       localBaseUrl: 'https://192.168.137.1:8000',
-      remoteBaseUrl: 'https://nodecloud.example.com',
+      tailcatForwarder: forwarder,
+      expectedTlsFingerprint: 'AA' * 32,
       expectedServerId: 'srv-1',
       lanPollInterval: const Duration(hours: 1),
       isOnWifiFn: () async => false,
       bindWifiFn: () async => false,
       unbindNetworkFn: () async {},
       clientFactory: () => MockClient((req) async {
-        if (req.url.host == 'nodecloud.example.com') {
+        if (req.url.host == '127.0.0.1' && req.url.port == 43209) {
           return http.Response(jsonEncode({'ok': true, 'server_id': 'srv-1'}), 200);
         }
         throw const SocketException('LAN down');
       }),
     );
+    await em.saveConfig(tailcatAddressValue: 'tcHANDOFF3333333333333333333333333333333333');
 
     bool uploadedOverCellular = false;
     final api = CloudApiClient(apiToken: 'tok_wifi', endpointManager: em);

@@ -1013,7 +1013,7 @@ class _CloudShellState extends State<CloudShell> with WidgetsBindingObserver {
     if (scanned == null || !mounted) return;
     try {
       await _api.applyPairing(
-        url: scanned['local_url'] ?? scanned['url']!,
+        url: scanned['local_url'] ?? scanned['url'] ?? '',
         remoteUrl: scanned['remote_url'] ?? '',
         syncPointerUrl: scanned['sync_pointer_url'] ?? '',
         syncKey: scanned['sync_key'] ?? '',
@@ -1024,11 +1024,12 @@ class _CloudShellState extends State<CloudShell> with WidgetsBindingObserver {
         certSha256: scanned['tls_fingerprint'] ?? scanned['cert_sha256'] ?? '',
         profileId: int.tryParse(scanned['profile_id'] ?? ''),
         profileName: scanned['profile_name'] ?? '',
+        tailcatAddress: scanned['tailcat_address'] ?? '',
+        pairedDeviceId: int.tryParse(scanned['device_id'] ?? ''),
       );
+      await _api.ensureAndRegisterHardwareKey();
+      await _api.fetchAuthMe();
       await _api.getStorage();
-      try {
-        await _api.fetchAuthMe();
-      } catch (_) {}
       await _refreshAll();
       _showSnack('Paired as ${scanned['device']}');
     } catch (e) {

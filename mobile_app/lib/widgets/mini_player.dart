@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
@@ -391,6 +392,139 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
     return '$m:${s.toString().padLeft(2, '0')}';
   }
 
+  Widget _headerIcon(
+    String tooltip,
+    IconData icon,
+    VoidCallback onPressed, {
+    Color color = Colors.white70,
+  }) => IconButton(
+    tooltip: tooltip,
+    constraints: const BoxConstraints.tightFor(width: 44, height: 44),
+    padding: EdgeInsets.zero,
+    iconSize: 24,
+    icon: Icon(icon, color: color),
+    onPressed: onPressed,
+  );
+
+  Widget _playerHeader(Map<String, dynamic> track, int tid, bool compact) {
+    final path = (track['rel_path'] as String? ?? '').toLowerCase();
+    final isVideo =
+        path.endsWith('.mp4') ||
+        path.endsWith('.m4v') ||
+        path.endsWith('.webm');
+    final controls = <Widget>[
+      if (isVideo)
+        _headerIcon(
+          _videoMode ? 'Switch to Audio' : 'Watch Video',
+          _videoMode ? Icons.music_note : Icons.ondemand_video,
+          () => _toggleInlineVideo(track),
+          color: _videoMode ? const Color(0xFF38BDF8) : Colors.white,
+        ),
+      _headerIcon(
+        track['is_favorite'] == true ? 'Remove from Favorites' : 'Favorite',
+        track['is_favorite'] == true ? Icons.favorite : Icons.favorite_border,
+        () async {
+          if (tid <= 0) return;
+          try {
+            final fav = await widget.api.toggleTrackFavorite(tid);
+            track['is_favorite'] = fav;
+            if (mounted) _refresh();
+          } catch (_) {}
+        },
+        color: track['is_favorite'] == true
+            ? Colors.pinkAccent
+            : Colors.white70,
+      ),
+      _headerIcon(
+        'Audio Effects & EQ',
+        Icons.equalizer,
+        () => showAudioEffectsSheet(context, widget.audio),
+        color:
+            widget.audio.eqEnabled ||
+                widget.audio.crossfadeSeconds > 0 ||
+                widget.audio.volumeNormalization
+            ? const Color(0xFF38BDF8)
+            : Colors.white70,
+      ),
+      _headerIcon(
+        'Sleep Timer',
+        Icons.bedtime_outlined,
+        () => _showSleepTimerSheet(context),
+        color: widget.audio.hasSleepTimer
+            ? const Color(0xFF38BDF8)
+            : Colors.white70,
+      ),
+      SizedBox(
+        width: 44,
+        height: 44,
+        child: TextButton(
+          style: TextButton.styleFrom(padding: EdgeInsets.zero),
+          onPressed: widget.audio.cycleSpeed,
+          child: Text(
+            '${widget.audio.speed}x',
+            style: const TextStyle(color: Colors.white, fontSize: 12),
+          ),
+        ),
+      ),
+    ];
+
+    final title = const Text(
+      'NOW PLAYING',
+      textAlign: TextAlign.center,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        color: Colors.white70,
+        fontSize: 13,
+        fontWeight: FontWeight.w600,
+      ),
+    );
+    final close = _headerIcon('Close player', Icons.close, () {
+      unawaited(widget.audio.stopAndClose());
+      Navigator.of(context).pop();
+    });
+
+    if (compact) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              _headerIcon(
+                'Minimize player',
+                Icons.keyboard_arrow_down,
+                () => Navigator.pop(context),
+                color: Colors.white,
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: title),
+              close,
+            ],
+          ),
+          const SizedBox(height: 2),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: controls,
+          ),
+        ],
+      );
+    }
+
+    return Row(
+      children: [
+        _headerIcon(
+          'Minimize player',
+          Icons.keyboard_arrow_down,
+          () => Navigator.pop(context),
+          color: Colors.white,
+        ),
+        Expanded(child: title),
+        ...controls,
+        close,
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final track = widget.audio.currentTrack;
@@ -410,190 +544,69 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
         child: Column(
           children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                IconButton(
-                  icon: const Icon(
-                    Icons.keyboard_arrow_down,
-                    color: Colors.white,
-                  ),
-                  onPressed: () => Navigator.pop(context),
-                ),
-                const Expanded(
-                  child: Text(
-                    'NOW PLAYING',
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: Colors.white70,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                Flexible(
-                  fit: FlexFit.loose,
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.centerRight,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if ((track['rel_path'] as String? ?? '')
-                            .toLowerCase()
-                            .endsWith('.mp4') ||
-                        (track['rel_path'] as String? ?? '')
-                            .toLowerCase()
-                            .endsWith('.m4v') ||
-                        (track['rel_path'] as String? ?? '')
-                            .toLowerCase()
-                            .endsWith('.webm'))
-                      IconButton(
-                        tooltip: _videoMode ? 'Switch to Audio' : 'Watch Video',
-                        icon: Icon(
-                          _videoMode ? Icons.music_note : Icons.ondemand_video,
-                          color: _videoMode
-                              ? const Color(0xFF38BDF8)
-                              : Colors.white,
-                        ),
-                        onPressed: () => _toggleInlineVideo(track),
-                      ),
-                    IconButton(
-                      tooltip: (track['is_favorite'] == true)
-                          ? 'Remove from Favorites'
-                          : 'Favorite',
-                      icon: Icon(
-                        (track['is_favorite'] == true)
-                            ? Icons.favorite
-                            : Icons.favorite_border,
-                        color: (track['is_favorite'] == true)
-                            ? Colors.pinkAccent
-                            : Colors.white70,
-                        size: 20,
-                      ),
-                      onPressed: tid <= 0
-                          ? null
-                          : () async {
-                              try {
-                                final fav = await widget.api
-                                    .toggleTrackFavorite(tid);
-                                track['is_favorite'] = fav;
-                                if (mounted) _refresh();
-                              } catch (_) {}
-                            },
-                    ),
-                    IconButton(
-                      tooltip: 'Audio Effects & EQ',
-                      icon: Icon(
-                        Icons.equalizer,
-                        color:
-                            (widget.audio.eqEnabled ||
-                                widget.audio.crossfadeSeconds > 0 ||
-                                widget.audio.volumeNormalization)
-                            ? const Color(0xFF38BDF8)
-                            : Colors.white70,
-                        size: 20,
-                      ),
-                      onPressed: () =>
-                          showAudioEffectsSheet(context, widget.audio),
-                    ),
-                    IconButton(
-                      tooltip: 'Sleep Timer',
-                      icon: Icon(
-                        Icons.bedtime_outlined,
-                        color: widget.audio.hasSleepTimer
-                            ? const Color(0xFF38BDF8)
-                            : Colors.white70,
-                        size: 20,
-                      ),
-                      onPressed: () => _showSleepTimerSheet(context),
-                    ),
-                    if (widget.audio.hasSleepTimer)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 4),
-                        child: Text(
-                          widget.audio.sleepTimerLabel,
-                          style: const TextStyle(
-                            color: Color(0xFF38BDF8),
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    TextButton(
-                      onPressed: widget.audio.cycleSpeed,
-                      child: Text(
-                        '${widget.audio.speed}x',
-                        style: const TextStyle(color: Colors.white),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Close player',
-                      icon: const Icon(Icons.close, color: Colors.white70),
-                      onPressed: () {
-                        unawaited(widget.audio.stopAndClose());
-                        Navigator.of(context).pop();
-                      },
-                    ),
-                  ],
-                ),
-                  ),
-                ),
-              ],
+            LayoutBuilder(
+              builder: (context, constraints) =>
+                  _playerHeader(track, tid, constraints.maxWidth < 520),
             ),
             Expanded(
               child: _subTab == null
-                  ? Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        if (_videoMode && _inlineVideoCtrl != null)
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(18),
-                            child: AspectRatio(
-                              aspectRatio: 16 / 9,
-                              child: Video(controller: _inlineVideoCtrl!),
+                  ? LayoutBuilder(
+                      builder: (context, constraints) {
+                        final coverSize = math.min(
+                          math.min(constraints.maxWidth * 0.9, 380.0),
+                          math.max(0.0, constraints.maxHeight - 110.0),
+                        );
+                        return Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            if (_videoMode && _inlineVideoCtrl != null)
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(18),
+                                child: AspectRatio(
+                                  aspectRatio: 16 / 9,
+                                  child: Video(controller: _inlineVideoCtrl!),
+                                ),
+                              )
+                            else if (tid > 0)
+                              _StableTrackCover(
+                                key: ValueKey('cover_$tid'),
+                                api: widget.api,
+                                trackId: tid,
+                                size: coverSize,
+                                radius: 18,
+                                iconSize: coverSize * 0.24,
+                                placeholderColor: const Color(0xFF18181B),
+                              ),
+                            SizedBox(height: math.min(22.0, coverSize * 0.07)),
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                track['title'] as String? ?? '',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
                             ),
-                          )
-                        else if (tid > 0)
-                          _StableTrackCover(
-                            key: ValueKey('cover_$tid'),
-                            api: widget.api,
-                            trackId: tid,
-                            size: 260,
-                            radius: 18,
-                            iconSize: 64,
-                            placeholderColor: const Color(0xFF18181B),
-                          ),
-                        const SizedBox(height: 22),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            track['title'] as String? ?? '',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 20,
-                              fontWeight: FontWeight.w700,
+                            const SizedBox(height: 4),
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                '${track['artist']} • ${track['album']}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 14,
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            '${track['artist']} • ${track['album']}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 14,
-                            ),
-                          ),
-                        ),
-                      ],
+                          ],
+                        );
+                      },
                     )
                   : _subTab == 'queue'
                   ? ReorderableListView.builder(

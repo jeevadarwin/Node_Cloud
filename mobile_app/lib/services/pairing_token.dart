@@ -20,6 +20,8 @@ class PairingPayload {
   final String role;
   final String profileId;
   final String profileName;
+  final String tailcatAddress;
+  final int? deviceId;
 
   const PairingPayload({
     required this.serverId,
@@ -33,6 +35,8 @@ class PairingPayload {
     this.role = 'admin',
     this.profileId = '',
     this.profileName = '',
+    this.tailcatAddress = '',
+    this.deviceId,
   });
 }
 
@@ -79,8 +83,11 @@ class PairingTokenParser {
       final token = (data['t'] ?? '').toString().trim();
       final localUrl = (data['l'] ?? '').toString().trim();
       final remoteUrl = (data['r'] ?? '').toString().trim();
+      final tailcatAddress = (data['tc'] ?? '').toString().trim();
       if (token.isEmpty ||
-          (!_isValidHttpUrl(localUrl) && !_isValidHttpUrl(remoteUrl))) {
+          (!_isValidHttpUrl(localUrl) &&
+              !_isValidHttpUrl(remoteUrl) &&
+              !_isValidTailcatAddress(tailcatAddress))) {
         throw const PairingTokenException(_invalidMsg);
       }
       return PairingPayload(
@@ -95,6 +102,10 @@ class PairingTokenParser {
         role: (data['o'] ?? 'admin').toString().trim(),
         profileId: (data['i'] ?? '').toString().trim(),
         profileName: (data['n'] ?? '').toString().trim(),
+        deviceId: int.tryParse((data['di'] ?? '').toString()),
+        tailcatAddress: _isValidTailcatAddress(tailcatAddress)
+            ? tailcatAddress
+            : '',
       );
     }
 
@@ -116,8 +127,13 @@ class PairingTokenParser {
           .toString()
           .trim();
       final remoteUrl = (data['remote_url'] ?? '').toString().trim();
+      final tailcatAddress = (data['tc'] ?? data['tailcat_address'] ?? '')
+          .toString()
+          .trim();
       if (token.isEmpty ||
-          (!_isValidHttpUrl(localUrl) && !_isValidHttpUrl(remoteUrl))) {
+          (!_isValidHttpUrl(localUrl) &&
+              !_isValidHttpUrl(remoteUrl) &&
+              !_isValidTailcatAddress(tailcatAddress))) {
         throw const PairingTokenException(_invalidMsg);
       }
       return PairingPayload(
@@ -136,9 +152,18 @@ class PairingTokenParser {
         profileName: (data['n'] ?? data['profile_name'] ?? '')
             .toString()
             .trim(),
+        deviceId: int.tryParse((data['device_id'] ?? '').toString()),
+        tailcatAddress: _isValidTailcatAddress(tailcatAddress)
+            ? tailcatAddress
+            : '',
       );
     }
 
     throw const PairingTokenException(_invalidMsg);
   }
+
+  static bool _isValidTailcatAddress(String address) =>
+      address.length >= 24 &&
+      address.length <= 8192 &&
+      RegExp(r'^tc[A-Za-z0-9_-]+$').hasMatch(address);
 }
