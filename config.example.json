@@ -7,15 +7,13 @@
   "max_concurrent_transcodes": 1,
   "transcode_idle_timeout_sec": 90,
   "tunnel": {
-    "provider": "none",
+    "provider": "tailcat",
     "binary_path": "",
     "auto_start": false,
     "rathole_config_path": ""
   },
   "drives": {
-    "Storage_Main": "./storage",
-    "HDD_1": "E:/",
-    "HDD_2": "F:/"
+    "Storage_Main": "./data/storage"
   },
   "skip_scan_dirs": [
     "$recycle.bin",
@@ -24,6 +22,7 @@
     "program files",
     "program files (x86)",
     "node_modules",
-    "build"
+    "build",
+    ".nodecloud_trash"
   ]
 }

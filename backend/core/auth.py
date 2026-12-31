@@ -154,6 +154,7 @@ _DPAPI_PREFIX = "dpapi:"
 _PROTECTED_SECRET_FIELDS = (
     "signing_secret", "sync_key", "cloudflared_token", "github_gist_token",
     "tailcat_private_key", "tailcat_preshared_key", "tailcat_address",
+    "tailcat_region_id",
 )
 
 
@@ -266,6 +267,7 @@ def _load_or_upgrade_secret_store() -> dict[str, str]:
     tailcat_private_key = _dpapi_unprotect(str(existing_data.get("tailcat_private_key") or "").strip())
     tailcat_preshared_key = _dpapi_unprotect(str(existing_data.get("tailcat_preshared_key") or "").strip())
     tailcat_address = _dpapi_unprotect(str(existing_data.get("tailcat_address") or "").strip())
+    tailcat_region_id = _dpapi_unprotect(str(existing_data.get("tailcat_region_id") or "").strip())
     version = int(existing_data.get("version") or 1)
 
     dirty = False
@@ -324,6 +326,13 @@ def _load_or_upgrade_secret_store() -> dict[str, str]:
     if tailcat_address:
         store["tailcat_address"] = tailcat_address
         _RAW_SECRETS_IN_MEM.add(tailcat_address)
+    if tailcat_region_id:
+        try:
+            rid = int(tailcat_region_id)
+            if rid > 0:
+                store["tailcat_region_id"] = str(rid)
+        except (TypeError, ValueError):
+            pass
     if dirty or not target_path.exists():
         _write_secret_store(store)
 
@@ -420,8 +429,24 @@ def get_tailcat_identity() -> tuple[str, str, str]:
     )
 
 
-def set_tailcat_identity(private_key: str, preshared_key: str, address: str = "") -> None:
-    """Persist Tailcat identity/address in DPAPI protected, owner-only secret storage."""
+def get_tailcat_region_id() -> int:
+    """Return the pinned Tailcat bootstrap DERP RegionID (0 if not yet pinned)."""
+    store = _SECRET_LOCK_CACHE or _load_or_upgrade_secret_store()
+    raw = str(store.get("tailcat_region_id") or "").strip()
+    try:
+        rid = int(raw)
+        return rid if rid > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def set_tailcat_identity(
+    private_key: str,
+    preshared_key: str,
+    address: str = "",
+    region_id: Optional[int] = None,
+) -> None:
+    """Persist Tailcat identity/address/region_id in DPAPI protected, owner-only secret storage."""
     global _SECRET_LOCK_CACHE
     private = str(private_key or "").strip()
     psk = str(preshared_key or "").strip()
@@ -430,14 +455,29 @@ def set_tailcat_identity(private_key: str, preshared_key: str, address: str = ""
         raise ValueError("Tailcat identity must include both keys")
     if clean_address and not re.fullmatch(r"tc[A-Za-z0-9_-]{20,}", clean_address):
         raise ValueError("Invalid Tailcat address")
+    if region_id is not None:
+        try:
+            parsed_region = int(region_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid Tailcat region_id") from exc
+        if parsed_region < 0:
+            raise ValueError("Invalid Tailcat region_id")
+    else:
+        parsed_region = None
     store = dict(_SECRET_LOCK_CACHE or _load_or_upgrade_secret_store())
     if private:
         store["tailcat_private_key"] = private
         store["tailcat_preshared_key"] = psk
         _RAW_SECRETS_IN_MEM.update((private, psk))
+        if parsed_region is not None:
+            if parsed_region > 0:
+                store["tailcat_region_id"] = str(parsed_region)
+            else:
+                store.pop("tailcat_region_id", None)
     else:
         store.pop("tailcat_private_key", None)
         store.pop("tailcat_preshared_key", None)
+        store.pop("tailcat_region_id", None)
     if clean_address:
         store["tailcat_address"] = clean_address
         _RAW_SECRETS_IN_MEM.add(clean_address)

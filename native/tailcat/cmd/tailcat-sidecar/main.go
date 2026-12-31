@@ -17,19 +17,114 @@ import (
 
 	"github.com/tailscale/tailcat"
 	"nodecloud/tailcat/internal/derp"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
 
 type identity struct {
 	PrivateKey string `json:"private_key"`
 	Preshared  string `json:"preshared_key"`
+	RegionID   int64  `json:"region_id,omitempty"`
 }
 
 type event struct {
-	Type    string `json:"type"`
-	Address string `json:"address,omitempty"`
-	Path    string `json:"path,omitempty"`
-	Error   string `json:"error,omitempty"`
+	Type        string `json:"type"`
+	Address     string `json:"address,omitempty"`
+	RegionID    int64  `json:"region_id,omitempty"`
+	Path        string `json:"path,omitempty"`
+	Healthy     *bool  `json:"healthy,omitempty"`
+	SleepResume bool   `json:"sleep_resume,omitempty"`
+	Warning     string `json:"warning,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+type serverStartConfig struct {
+	Key            key.NodePrivate
+	PresharedKey   tailcat.PresharedKey
+	PinnedRegionID tailcfg.DERPRegionID
+	DERPMapURL     string
+	DERPMapCache   tailcat.DERPMapCache
+	OnTCP          func(uint16) func(net.Conn)
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func newTailcatServer(cfg serverStartConfig, regionID tailcfg.DERPRegionID, explicitRegion *tailcfg.DERPRegion) *tailcat.Server {
+	derpURL := cfg.DERPMapURL
+	if derpURL == "" {
+		derpURL = derp.DefaultDERPMapURL
+	}
+	cache := cfg.DERPMapCache
+	if cache == nil {
+		cache = derp.NewFallbackCache()
+	}
+	s := &tailcat.Server{
+		Key:          cfg.Key,
+		PresharedKey: cfg.PresharedKey,
+		DERPMapURL:   derpURL,
+		DERPMapCache: cache,
+		OnTCP:        cfg.OnTCP,
+		Logf:         func(string, ...any) {},
+	}
+	if explicitRegion != nil {
+		s.Region = explicitRegion
+	} else if regionID > 0 {
+		s.RegionID = regionID
+	}
+	return s
+}
+
+func pickOptimalRegionID(ctx context.Context, derpURL string, cache tailcat.DERPMapCache) (tailcfg.DERPRegionID, error) {
+	ci := &tailcat.ConnInfo{RegionID: -1}
+	if err := ci.Expand(ctx, tailcat.ExpandForServer, tailcat.DERPMapURL(derpURL), cache); err != nil {
+		return 0, err
+	}
+	if len(ci.Region) == 0 || ci.Region[0] == nil || ci.Region[0].RegionID <= 0 {
+		return 0, errors.New("failed to select bootstrap DERP region")
+	}
+	return ci.Region[0].RegionID, nil
+}
+
+func startTailcatServer(ctx context.Context, cfg serverStartConfig) (*tailcat.Server, tailcfg.DERPRegionID, []string, error) {
+	derpURL := cfg.DERPMapURL
+	if derpURL == "" {
+		derpURL = derp.DefaultDERPMapURL
+	}
+	cache := cfg.DERPMapCache
+	if cache == nil {
+		cache = derp.NewFallbackCache()
+	}
+	cfg.DERPMapURL = derpURL
+	cfg.DERPMapCache = cache
+
+	var warnings []string
+	if cfg.PinnedRegionID > 0 {
+		server := newTailcatServer(cfg, cfg.PinnedRegionID, nil)
+		if err := server.StartContext(ctx); err == nil {
+			return server, cfg.PinnedRegionID, warnings, nil
+		} else {
+			if staticMap := derp.StaticFallbackDERPMap(); staticMap != nil {
+				if staticReg := staticMap.Regions[cfg.PinnedRegionID]; staticReg != nil {
+					staticServer := newTailcatServer(cfg, 0, staticReg)
+					if staticErr := staticServer.StartContext(ctx); staticErr == nil {
+						warnings = append(warnings, fmt.Sprintf("Pinned DERP region %d absent from live map; using static fallback region", cfg.PinnedRegionID))
+						return staticServer, cfg.PinnedRegionID, warnings, nil
+					}
+				}
+			}
+			warnings = append(warnings, fmt.Sprintf("Pinned DERP region %d unavailable (%v); selecting optimal region", cfg.PinnedRegionID, err))
+		}
+	}
+
+	chosenID, err := pickOptimalRegionID(ctx, derpURL, cache)
+	if err != nil {
+		return nil, 0, warnings, fmt.Errorf("Tailcat server could not start: %w", err)
+	}
+	server := newTailcatServer(cfg, chosenID, nil)
+	if err := server.StartContext(ctx); err != nil {
+		return nil, 0, warnings, fmt.Errorf("Tailcat server could not start: %w", err)
+	}
+	return server, chosenID, warnings, nil
 }
 
 func emit(v event) { _ = json.NewEncoder(os.Stdout).Encode(v) }
@@ -82,18 +177,7 @@ func serve() error {
 	if err := psk.UnmarshalText([]byte(id.Preshared)); err != nil {
 		return errors.New("invalid identity")
 	}
-	server := &tailcat.Server{
-		Key:          priv,
-		PresharedKey: psk,
-		// Try the live Tailscale DERP map first, and fall back to the full
-		// multi-region static DERP map if the fetch fails or times out so
-		// RegionID=0 picks the lowest-latency global relay automatically while
-		// keeping direct UDP NAT traversal enabled.
-		DERPMapURL:   derp.DefaultDERPMapURL,
-		DERPMapCache: derp.NewFallbackCache(),
-		Logf:         func(string, ...any) {},
-	}
-	server.OnTCP = func(p uint16) func(net.Conn) {
+	onTCP := func(p uint16) func(net.Conn) {
 		if int(p) != port {
 			return nil
 		}
@@ -119,16 +203,34 @@ func serve() error {
 			<-copyDone
 		}
 	}
-	if err := server.Start(); err != nil {
-		return fmt.Errorf("Tailcat server could not start: %w", err)
-	}
-	defer server.Close()
-	address := string(server.TailcatAddr())
-	emit(event{Type: "ready", Address: address})
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// Try the live Tailscale DERP map first, and fall back to the full
+	// multi-region static DERP map if the fetch fails or times out so
+	// an unpinned startup picks the lowest-latency global relay once and
+	// pins its RegionID permanently, while keeping direct UDP NAT traversal enabled.
+	server, regionID, warnings, err := startTailcatServer(ctx, serverStartConfig{
+		Key:            priv,
+		PresharedKey:   psk,
+		PinnedRegionID: tailcfg.DERPRegionID(id.RegionID),
+		DERPMapURL:     derp.DefaultDERPMapURL,
+		DERPMapCache:   derp.NewFallbackCache(),
+		OnTCP:          onTCP,
+	})
+	if err != nil {
+		return err
+	}
+	defer server.Close()
+	for _, w := range warnings {
+		emit(event{Type: "warning", Warning: w})
+	}
+	address := string(server.TailcatAddr())
+	emit(event{Type: "ready", Address: address, RegionID: int64(regionID)})
+
+	lastWallUnix := time.Now().Unix()
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -138,6 +240,10 @@ func serve() error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+			nowUnix := time.Now().Unix()
+			sleepResume := (nowUnix - lastWallUnix) > 20
+			lastWallUnix = nowUnix
+
 			path := "offline"
 			st := server.Status()
 			for _, peer := range st.Peer {
@@ -151,7 +257,14 @@ func serve() error {
 					path = "relay"
 				}
 			}
-			emit(event{Type: "status", Path: path})
+			relayUp := st.Self != nil && strings.TrimSpace(st.Self.Relay) != ""
+			healthy := relayUp || path != "offline"
+			emit(event{
+				Type:        "status",
+				Path:        path,
+				Healthy:     boolPtr(healthy),
+				SleepResume: sleepResume,
+			})
 		}
 	}
 }

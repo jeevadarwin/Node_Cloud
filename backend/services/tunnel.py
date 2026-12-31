@@ -19,9 +19,10 @@ from backend.core.auth import (
     SecretRedactingFilter,
     get_cloudflared_token,
     get_server_identity,
+    get_tailcat_identity,
+    get_tailcat_region_id,
     has_cloudflared_token,
     redact_secret_text,
-    get_tailcat_identity,
     set_tailcat_identity,
 )
 
@@ -197,8 +198,15 @@ class TunnelManager:
         self._started_at: Optional[float] = None
         self._consecutive_failures = 0
         self._logger = _get_tunnel_logger()
+        self._active_provider = ""
         self._tailcat_address = ""
+        self._tailcat_region_id = 0
         self._tailcat_path = "offline"
+        self._tailcat_healthy = True
+        self._tailcat_unhealthy_since: Optional[float] = None
+        self._tailcat_unhealthy_grace_sec = 12.0
+        self._tailcat_restart_delay_base = 1.0
+        self._tailcat_sleep_resume = False
         self._tailcat_ready_queue = None
 
     def resolve_binary(self, provider: str = "cloudflared", configured_path: str = "") -> tuple[Optional[Path], str]:
@@ -258,6 +266,8 @@ class TunnelManager:
                 or str(cfg_mod.DEFAULT_RATHOLE_CONFIG_PATH),
                 "has_cloudflared_token": has_cloudflared_token(),
                 "tailcat_path": self._tailcat_path if provider == "tailcat" else "",
+                "tailcat_region_id": self._tailcat_region_id if provider == "tailcat" else 0,
+                "tailcat_healthy": bool(self._tailcat_healthy) if provider == "tailcat" else True,
                 "last_error": self._last_error
                 or ("" if installing else (bin_err if provider in {"cloudflared", "rathole"} and not binary_found else "")),
             }
@@ -344,6 +354,7 @@ class TunnelManager:
     def _spawn_locked(self) -> bool:
         cfg = cfg_mod.get_tunnel_config()
         provider = cfg["provider"]
+        self._active_provider = provider
         if provider == "none":
             self._last_error = "No tunnel provider selected"
             return False
@@ -417,6 +428,7 @@ class TunnelManager:
             return False
 
         private_key, psk, _ = get_tailcat_identity()
+        region_id = get_tailcat_region_id()
         if not private_key or not psk:
             try:
                 made = subprocess.run(
@@ -429,13 +441,21 @@ class TunnelManager:
                 psk = str(identity.get("preshared_key") or "").strip()
                 if not private_key or not psk:
                     raise ValueError("empty Tailcat identity")
-                set_tailcat_identity(private_key, psk)
+                set_tailcat_identity(private_key, psk, region_id=0)
+                region_id = 0
             except Exception:
                 self._last_error = "Tailcat identity generation failed"
                 self._log_warn(self._last_error)
                 return False
 
         try:
+            self._tailcat_address = ""
+            self._tailcat_region_id = region_id
+            self._tailcat_path = "offline"
+            self._tailcat_healthy = True
+            self._tailcat_unhealthy_since = None
+            self._tailcat_sleep_resume = False
+
             kwargs: dict = {
                 "stdin": subprocess.PIPE,
                 "stdout": subprocess.PIPE,
@@ -453,7 +473,10 @@ class TunnelManager:
                 [str(binary), "serve", str(cfg_mod.SERVER_PORT)], **kwargs
             )
             assert proc.stdin is not None
-            proc.stdin.write(json.dumps({"private_key": private_key, "preshared_key": psk}))
+            stdin_payload: dict = {"private_key": private_key, "preshared_key": psk}
+            if region_id > 0:
+                stdin_payload["region_id"] = region_id
+            proc.stdin.write(json.dumps(stdin_payload))
             proc.stdin.close()
             ready = threading.Event()
             self._tailcat_ready_queue = (proc, ready)
@@ -497,16 +520,52 @@ class TunnelManager:
                 kind = str(item.get("type") or "")
                 if kind == "ready":
                     address = str(item.get("address") or "").strip()
+                    raw_region = item.get("region_id")
+                    try:
+                        ready_region = int(raw_region) if raw_region is not None else 0
+                    except (TypeError, ValueError):
+                        ready_region = 0
                     try:
                         private_key, psk, _ = get_tailcat_identity()
-                        set_tailcat_identity(private_key, psk, address)
+                        existing_region = get_tailcat_region_id()
+                        region_to_store = (
+                            ready_region
+                            if ready_region > 0
+                            else (existing_region if existing_region > 0 else None)
+                        )
+                        set_tailcat_identity(
+                            private_key, psk, address, region_id=region_to_store
+                        )
                         self._tailcat_address = address
+                        self._tailcat_region_id = int(region_to_store or 0)
                     except Exception:
                         self._tailcat_address = ""
+                    self._tailcat_healthy = True
+                    self._tailcat_unhealthy_since = None
+                    self._tailcat_sleep_resume = False
                     ready.set()
                 elif kind == "status":
                     path = str(item.get("path") or "offline")
                     self._tailcat_path = path if path in {"offline", "direct", "relay"} else "offline"
+                    healthy_val = item.get("healthy")
+                    sleep_resume = bool(item.get("sleep_resume", False))
+                    with self._lock:
+                        if sleep_resume:
+                            self._tailcat_sleep_resume = True
+                        if healthy_val is None:
+                            is_healthy = True
+                        else:
+                            is_healthy = bool(healthy_val) or self._tailcat_path != "offline"
+                        self._tailcat_healthy = is_healthy
+                        if is_healthy and not sleep_resume:
+                            self._tailcat_unhealthy_since = None
+                            self._consecutive_failures = 0
+                        elif self._tailcat_unhealthy_since is None:
+                            self._tailcat_unhealthy_since = time.monotonic()
+                elif kind == "warning":
+                    warn_msg = str(item.get("warning") or "").strip()
+                    if warn_msg:
+                        self._log_warn(f"Tailcat warning: {redact_secret_text(warn_msg)[:300]}")
                 elif kind == "error":
                     message = str(item.get("error") or "Tailcat startup failed").strip()
                     self._last_error = redact_secret_text(message)[:300]
@@ -529,8 +588,9 @@ class TunnelManager:
         with self._lock:
             was_running = self._proc is not None and self._proc.poll() is None
         self.stop()
-        set_tailcat_identity("", "", "")
+        set_tailcat_identity("", "", "", region_id=0)
         self._tailcat_address = ""
+        self._tailcat_region_id = 0
         if was_running:
             return self.start()
         return self.get_status()
@@ -545,6 +605,60 @@ class TunnelManager:
                 return
             rc = proc.poll()
             if rc is None:
+                should_restart_tailcat = False
+                reason = ""
+                failures = 0
+                delay_base = 1.0
+                with self._lock:
+                    if (
+                        self._active_provider == "tailcat"
+                        and not self._stop_requested
+                        and self._proc is proc
+                    ):
+                        now_m = time.monotonic()
+                        if self._tailcat_sleep_resume:
+                            should_restart_tailcat = True
+                            reason = "system wake/sleep resume detected"
+                        elif (
+                            not self._tailcat_healthy
+                            and self._tailcat_unhealthy_since is not None
+                            and (now_m - self._tailcat_unhealthy_since) >= self._tailcat_unhealthy_grace_sec
+                        ):
+                            should_restart_tailcat = True
+                            reason = "Tailcat relay remained offline past grace period"
+                    if should_restart_tailcat:
+                        self._proc = None
+                        self._tailcat_sleep_resume = False
+                        self._tailcat_unhealthy_since = None
+                        self._tailcat_healthy = False
+                        self._consecutive_failures += 1
+                        failures = self._consecutive_failures
+                        delay_base = max(0.0, float(self._tailcat_restart_delay_base))
+                if should_restart_tailcat:
+                    self._log_warn(
+                        f"Restarting Tailcat sidecar ({reason}; attempt {failures}/{MAX_CONSECUTIVE_FAILURES})"
+                    )
+                    try:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=3.0)
+                            except Exception:
+                                proc.kill()
+                    except Exception:
+                        pass
+                    if failures > MAX_CONSECUTIVE_FAILURES:
+                        self._log_warn("Tunnel restart limit reached; staying stopped until manually started")
+                        return
+                    delay = min(60.0, delay_base * (2 ** min(failures - 1, 5)))
+                    if delay > 0 and self._stop_event.wait(timeout=delay):
+                        return
+                    with self._lock:
+                        if self._stop_requested:
+                            return
+                        if not self._spawn_locked():
+                            return
+                    continue
                 self._stop_event.wait(timeout=0.5)
                 continue
 
@@ -642,6 +756,7 @@ class TunnelManager:
             self._stop_requested = True
             self._installing = False
             self._stop_event.set()
+            self._active_provider = ""
             proc = self._proc
             self._proc = None
             if self._quick_tunnel_url:

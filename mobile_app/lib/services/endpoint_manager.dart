@@ -453,22 +453,46 @@ class EndpointManager extends ChangeNotifier {
     }
   }
 
+  Future<void> _ensureTailcatForwarderReady({bool restart = false}) async {
+    if (kIsWeb ||
+        !tailcatAddress.startsWith('tc') ||
+        !tailcatForwarder.available) {
+      return;
+    }
+    final notRunning =
+        tailcatLocalPort == null || tailcatForwarder.status == 0;
+    if (!restart && !notRunning) {
+      return;
+    }
+    if (restart || tailcatForwarder.status == 0) {
+      await tailcatForwarder.stop();
+    }
+    tailcatLocalPort = await tailcatForwarder.start(
+      tailcatAddress,
+      _serverPortFromLocalUrl(),
+    );
+  }
+
+  Future<RouteMode> refreshRouteOnResume() {
+    final shouldForceReconnect =
+        routeMode == RouteMode.offline &&
+        routePreference != RoutePreference.lanOnly;
+    return refreshRoute(force: shouldForceReconnect);
+  }
+
   Future<RouteMode> refreshRoute({bool force = false}) {
     final existing = _inFlightRefresh;
-    if (existing != null && !force) {
+    if (existing != null) {
       return existing;
     }
-    if (existing != null && force) {
-      return existing;
-    }
-    final fut = _doRefreshRoute().whenComplete(() {
+    final fut = _doRefreshRoute(force: force).whenComplete(() {
       _inFlightRefresh = null;
     });
     _inFlightRefresh = fut;
     return fut;
   }
 
-  Future<RouteMode> _doRefreshRoute() async {
+  Future<RouteMode> _doRefreshRoute({bool force = false}) async {
     if (kIsWeb) {
       _activeBaseUrl = Uri.base.origin;
       final probe = await _probeHealth(_activeBaseUrl, onlineTimeout);
@@ -484,7 +508,8 @@ class EndpointManager extends ChangeNotifier {
     try {
       if (routePreference == RoutePreference.onlineOnly) {
         await _unbindNetwork();
-        final onlineBase = onlineBaseUrl;
+        await _ensureTailcatForwarderReady();
+        var onlineBase = onlineBaseUrl;
         if (onlineBase.isNotEmpty) {
           final probe = await _probeHealth(onlineBase, onlineTimeout);
           if (probe.ok) {
@@ -493,6 +518,24 @@ class EndpointManager extends ChangeNotifier {
             _lastLatencyMs = probe.latencyMs;
             await refreshTailcatPathInfo();
             return _routeMode;
+          }
+          if ((force ||
+                  _routeMode == RouteMode.offline ||
+                  tailcatForwarder.status == 0) &&
+              tailcatAddress.startsWith('tc') &&
+              tailcatForwarder.available) {
+            await _ensureTailcatForwarderReady(restart: true);
+            onlineBase = onlineBaseUrl;
+            if (onlineBase.isNotEmpty) {
+              final retryProbe = await _probeHealth(onlineBase, onlineTimeout);
+              if (retryProbe.ok) {
+                _activeBaseUrl = onlineBase;
+                _routeMode = RouteMode.online;
+                _lastLatencyMs = retryProbe.latencyMs;
+                await refreshTailcatPathInfo();
+                return _routeMode;
+              }
+            }
           }
         }
         if (onlineBaseUrl.isNotEmpty) {
@@ -529,9 +572,11 @@ class EndpointManager extends ChangeNotifier {
         }
       }
 
-      if (routePreference == RoutePreference.auto && onlineBaseUrl.isNotEmpty) {
+      if (routePreference == RoutePreference.auto &&
+          (onlineBaseUrl.isNotEmpty || tailcatAddress.startsWith('tc'))) {
         await _unbindNetwork();
-        final onlineBase = onlineBaseUrl;
+        await _ensureTailcatForwarderReady();
+        var onlineBase = onlineBaseUrl;
         if (onlineBase.isNotEmpty) {
           final onlineProbe = await _probeHealth(onlineBase, onlineTimeout);
           if (onlineProbe.ok) {
@@ -540,6 +585,24 @@ class EndpointManager extends ChangeNotifier {
             _lastLatencyMs = onlineProbe.latencyMs;
             await refreshTailcatPathInfo();
             return _routeMode;
+          }
+          if ((force ||
+                  _routeMode == RouteMode.offline ||
+                  tailcatForwarder.status == 0) &&
+              tailcatAddress.startsWith('tc') &&
+              tailcatForwarder.available) {
+            await _ensureTailcatForwarderReady(restart: true);
+            onlineBase = onlineBaseUrl;
+            if (onlineBase.isNotEmpty) {
+              final retryProbe = await _probeHealth(onlineBase, onlineTimeout);
+              if (retryProbe.ok) {
+                _activeBaseUrl = onlineBase;
+                _routeMode = RouteMode.online;
+                _lastLatencyMs = retryProbe.latencyMs;
+                await refreshTailcatPathInfo();
+                return _routeMode;
+              }
+            }
           }
         }
       }

@@ -135,4 +135,42 @@ void main() {
     expect(manager.onlineBaseUrl, 'http://127.0.0.1:43212');
     manager.dispose();
   });
+
+  test(
+    'Restarts Tailcat forwarder when forced route refresh fails over a stale socket',
+    () async {
+      const address = 'tcEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE';
+      final forwarder = MockTailcatForwarder(port: 43215);
+      final manager = EndpointManager(
+        localBaseUrl: 'http://192.168.1.3:8000',
+        tailcatForwarder: forwarder,
+        expectedServerId: 'server-1',
+        isOnWifiFn: () async => false,
+        clientFactory: () => MockClient((request) async {
+          if (request.url.host == '127.0.0.1' && request.url.port == 43215) {
+            // Fail on initial start (starts == 1), succeed after restart (starts >= 2)
+            if (forwarder.starts >= 2) {
+              return http.Response(
+                jsonEncode({'ok': true, 'server_id': 'server-1'}),
+                200,
+              );
+            }
+          }
+          return http.Response('offline', 503);
+        }),
+      );
+      await manager.saveConfig(
+        tailcatAddressValue: address,
+        preference: RoutePreference.onlineOnly,
+      );
+      expect(forwarder.starts, 1);
+
+      expect(await manager.refreshRoute(), RouteMode.offline);
+      expect(await manager.refreshRouteOnResume(), RouteMode.online);
+      expect(forwarder.stops, greaterThanOrEqualTo(1));
+      expect(forwarder.starts, 2);
+      expect(manager.activeBaseUrl, 'http://127.0.0.1:43215');
+      manager.dispose();
+    },
+  );
 }

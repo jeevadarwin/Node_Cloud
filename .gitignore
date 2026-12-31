@@ -4,12 +4,15 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.venv*/
 venv/
 env/
+ENV/
 *.egg-info/
 dist/
 
-# Flutter & Android
+# Flutter, Android & Web build outputs
+build/
 mobile_app/build/
 mobile_app/android/build/
 mobile_app/.dart_tool/
@@ -28,7 +31,15 @@ mobile_app/android/app/src/main/jniLibs/**/*.so
 *.keystore
 key.properties
 
-# Local runtime, secrets, personal data & caches
+# Compiled binaries & shared libraries
+*.exe
+*.dll
+*.so
+*.dylib
+/tailcat-sidecar
+data/bin/tailcat-sidecar*
+
+# Local runtime, secrets, certificates, databases, personal data & caches
 data/
 config.json
 server_secret.json
@@ -37,8 +48,21 @@ server_secret.json
 cookies.txt
 media.db
 media.db-*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.pem
+*.crt
+*.key
+*.p12
+*.pfx
 server.log
 *.log
+logs/
+cache/
+backups/
 play_journal.jsonl
 failed_log.txt
 downloaded.txt
@@ -65,6 +89,11 @@ firebase_web/public/
 firebase_web/skills-lock.json
 
 # OS / editor / temporary clutter
+.vscode/
+.idea/
+*.iml
+*.suo
+*.user
 .mypy_cache/
 .ruff_cache/
 .coverage

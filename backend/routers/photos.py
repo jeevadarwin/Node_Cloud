@@ -213,7 +213,6 @@ async def get_photo_memories(request: Request):
 
     today = datetime.now().date()
     target_md = {(today + timedelta(days=d)).strftime("%m-%d") for d in range(-3, 4)}
-    cur_year = today.year
 
     placeholders = ",".join("?" for _ in online)
     params: list = [pid, *online.keys()]
@@ -245,13 +244,14 @@ async def get_photo_memories(request: Request):
         if len(taken) < 10:
             continue
         try:
-            yr = int(taken[:4])
+            taken_date = datetime.strptime(taken[:10], "%Y-%m-%d").date()
         except ValueError:
             continue
-        if yr >= cur_year:
+        delta_days = (today - taken_date).days
+        if delta_days < 30:
             continue
         if taken[5:10] in target_md:
-            ago = cur_year - yr
+            ago = max(1, round(delta_days / 365.2425))
             by_years_ago.setdefault(ago, []).append(dict(r))
 
     memories = []

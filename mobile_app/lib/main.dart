@@ -342,7 +342,7 @@ class _CloudShellState extends State<CloudShell> with WidgetsBindingObserver {
         state == AppLifecycleState.detached) {
       unawaited(_audio.persistState());
     } else if (state == AppLifecycleState.resumed) {
-      unawaited(_api.endpointManager.refreshRoute());
+      unawaited(_api.endpointManager.refreshRouteOnResume());
       _transfers.onAppResume();
     }
   }
