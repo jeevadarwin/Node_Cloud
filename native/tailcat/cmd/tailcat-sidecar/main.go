@@ -50,13 +50,14 @@ type serverStartConfig struct {
 func boolPtr(v bool) *bool { return &v }
 
 func newTailcatServer(cfg serverStartConfig, regionID tailcfg.DERPRegionID, explicitRegion *tailcfg.DERPRegion) *tailcat.Server {
+	defCfg := derp.DefaultMapConfig()
 	derpURL := cfg.DERPMapURL
 	if derpURL == "" {
-		derpURL = derp.DefaultDERPMapURL
+		derpURL = defCfg.URL
 	}
 	cache := cfg.DERPMapCache
 	if cache == nil {
-		cache = derp.NewFallbackCache()
+		cache = defCfg.Cache
 	}
 	s := &tailcat.Server{
 		Key:          cfg.Key,
@@ -86,13 +87,14 @@ func pickOptimalRegionID(ctx context.Context, derpURL string, cache tailcat.DERP
 }
 
 func startTailcatServer(ctx context.Context, cfg serverStartConfig) (*tailcat.Server, tailcfg.DERPRegionID, []string, error) {
+	defCfg := derp.DefaultMapConfig()
 	derpURL := cfg.DERPMapURL
 	if derpURL == "" {
-		derpURL = derp.DefaultDERPMapURL
+		derpURL = defCfg.URL
 	}
 	cache := cfg.DERPMapCache
 	if cache == nil {
-		cache = derp.NewFallbackCache()
+		cache = defCfg.Cache
 	}
 	cfg.DERPMapURL = derpURL
 	cfg.DERPMapCache = cache
@@ -212,12 +214,13 @@ func serve() error {
 	// multi-region static DERP map if the fetch fails or times out so
 	// an unpinned startup picks the lowest-latency global relay once and
 	// pins its RegionID permanently, while keeping direct UDP NAT traversal enabled.
+	defDerp := derp.DefaultMapConfig()
 	server, regionID, warnings, err := startTailcatServer(ctx, serverStartConfig{
 		Key:            priv,
 		PresharedKey:   psk,
 		PinnedRegionID: tailcfg.DERPRegionID(id.RegionID),
-		DERPMapURL:     derp.DefaultDERPMapURL,
-		DERPMapCache:   derp.NewFallbackCache(),
+		DERPMapURL:     defDerp.URL,
+		DERPMapCache:   defDerp.Cache,
 		OnTCP:          onTCP,
 	})
 	if err != nil {

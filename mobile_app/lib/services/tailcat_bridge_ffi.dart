@@ -10,6 +10,8 @@ typedef _StartNative = ffi.Int32 Function(ffi.Pointer<Utf8>, ffi.Int32);
 typedef _StartDart = int Function(ffi.Pointer<Utf8>, int);
 typedef _StopNative = ffi.Int32 Function();
 typedef _StopDart = int Function();
+typedef _ReconnectNative = ffi.Int32 Function();
+typedef _ReconnectDart = int Function();
 typedef _StatusNative = ffi.Int32 Function();
 typedef _StatusDart = int Function();
 typedef _PathInfoNative = ffi.Int32 Function(ffi.Pointer<Utf8>, ffi.Int32);
@@ -21,6 +23,7 @@ class AndroidTailcatBridge implements TailcatForwarder {
   ffi.DynamicLibrary? _library;
   _StartDart? _start;
   _StopDart? _stop;
+  _ReconnectDart? _reconnect;
   _StatusDart? _status;
   _PathInfoDart? _pathInfo;
   int _localPort = 0;
@@ -35,6 +38,13 @@ class AndroidTailcatBridge implements TailcatForwarder {
       _stop = _library!.lookupFunction<_StopNative, _StopDart>(
         'tc_bridge_stop',
       );
+      try {
+        _reconnect = _library!.lookupFunction<_ReconnectNative, _ReconnectDart>(
+          'tc_bridge_reconnect',
+        );
+      } catch (_) {
+        _reconnect = null;
+      }
       _status = _library!.lookupFunction<_StatusNative, _StatusDart>(
         'tc_bridge_status',
       );
@@ -73,6 +83,14 @@ class AndroidTailcatBridge implements TailcatForwarder {
   Future<void> stop() async {
     if (available) _stop!.call();
     _localPort = 0;
+  }
+
+  @override
+  Future<bool> reconnect() async {
+    if (!available || _localPort <= 0 || _reconnect == null) {
+      return false;
+    }
+    return _reconnect!.call() == 0;
   }
 
   @override

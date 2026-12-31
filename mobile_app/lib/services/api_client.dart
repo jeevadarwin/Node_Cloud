@@ -199,6 +199,8 @@ class CloudApiClient {
   }
 
   http.Client? _httpClient;
+  http.Client? _mediaHttpClient;
+  bool _hasCustomDebugClient = false;
   CacheManager? _pinnedCacheManager;
   final LocalTlsProxy _tlsProxy = LocalTlsProxy();
   Future<Uint8List?> Function(String alias, Uint8List payload)?
@@ -271,10 +273,25 @@ class CloudApiClient {
     return fut;
   }
 
+  /// Dedicated HTTP pool for interactive API requests and /api/health probes.
   http.Client get httpClient => _httpClient ??= _buildPinnedClient();
+
+  /// Separate HTTP pool for media streaming, LocalTlsProxy byte-range forwarding,
+  /// audio prefetching, and thumbnail downloads so heavy media traffic never starves probes.
+  http.Client get mediaHttpClient {
+    if (_mediaHttpClient != null) return _mediaHttpClient!;
+    if (_hasCustomDebugClient && _httpClient != null) return _httpClient!;
+    return _mediaHttpClient ??= _buildPinnedClient();
+  }
 
   void debugSetHttpClient(http.Client client) {
     _httpClient = client;
+    _hasCustomDebugClient = true;
+  }
+
+  @visibleForTesting
+  void debugSetMediaHttpClient(http.Client client) {
+    _mediaHttpClient = client;
   }
 
   CacheManager get pinnedCacheManager => _pinnedCacheManager ??= CacheManager(
@@ -307,7 +324,7 @@ class CloudApiClient {
 
   void _configureTlsProxy() {
     _tlsProxy.configure(
-      clientProvider: () => httpClient,
+      clientProvider: () => mediaHttpClient,
       headersProvider: () => authHeaders,
       baseUrlProvider: () => baseUrl,
       signedHeadersProvider: (method, uri) => _buildSignedHeaders(method, uri),
@@ -325,6 +342,9 @@ class CloudApiClient {
   void _rebuildPinnedClient() {
     _httpClient?.close();
     _httpClient = null;
+    _mediaHttpClient?.close();
+    _mediaHttpClient = null;
+    _hasCustomDebugClient = false;
     _pinnedCacheManager = null;
     _configureTlsProxy();
   }
@@ -403,13 +423,17 @@ class CloudApiClient {
   String _keystoreAlias(String serverId, int devId) =>
       'nodecloud_device_${serverId.isEmpty ? "default" : serverId}_$devId';
 
-  Future<void> saveUrl(String url) async {
+  Future<void> saveUrl(String url, {bool refresh = false}) async {
     final clean = url.trim().replaceAll(RegExp(r'/+$'), '');
     if (clean != baseUrl) {
       _identityVerifiedForSession = false;
       _authSuspended = false;
+      failedThumbUrls.clear();
     }
     await endpointManager.saveConfig(localUrl: clean);
+    if (refresh) {
+      await endpointManager.refreshRoute(force: true);
+    }
   }
 
   Future<void> saveToken(String token) async {
@@ -533,9 +557,17 @@ class CloudApiClient {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_deviceIdPrefKey);
     } catch (_) {}
+    var normalizedUrl = url.trim();
+    if (certSha256.trim().isNotEmpty &&
+        normalizedUrl.toLowerCase().startsWith('http://')) {
+      final parsed = Uri.tryParse(normalizedUrl);
+      if (parsed != null && parsed.hasAuthority) {
+        normalizedUrl = parsed.replace(scheme: 'https').toString();
+      }
+    }
     await saveCertSha256(certSha256);
     await endpointManager.saveConfig(
-      localUrl: url,
+      localUrl: normalizedUrl,
       remoteUrl: remoteUrl,
       pointerUrl: syncPointerUrl.isNotEmpty ? syncPointerUrl : null,
       syncKeyValue: syncKey.isNotEmpty ? syncKey : null,
@@ -1247,7 +1279,7 @@ class CloudApiClient {
         for (final ip in hits.whereType<String>()) {
           final cand = 'https://$ip:8000';
           if (await _probeServer(cand)) {
-            await saveUrl(cand);
+            await saveUrl(cand, refresh: true);
             return cand;
           }
         }
@@ -3505,7 +3537,7 @@ class SignedHttpFileService extends FileService {
     final sigHdrs = await _api._buildSignedHeaders('GET', targetUri);
     final req = http.Request('GET', targetUri);
     req.headers.addAll(_api._headers({...sigHdrs, ...?extraHeaders}));
-    return _api.httpClient.send(req).timeout(const Duration(seconds: 20));
+    return _api.mediaHttpClient.send(req).timeout(const Duration(seconds: 20));
   }
 
   @override

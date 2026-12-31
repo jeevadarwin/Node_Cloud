@@ -221,13 +221,14 @@
           <button class="sec" onclick="saveTlsMode()">Apply</button>
           <button class="sec" onclick="regenTlsCert()">Regenerate Cert</button>
         </div>
-        <div class="muted" id="tlsCertHint" style="font-size:11px; word-break:break-all; margin-bottom:10px;"></div>
+        <div class="muted" id="tlsCertHint" style="font-size:11px; word-break:break-all; margin-bottom:6px;"></div>
+        <div class="muted" id="tlsLiveHint" style="font-size:11px; margin-bottom:10px;"></div>
         <div class="row" style="margin-bottom:6px;">
           <label style="display:flex; align-items:center; gap:8px; font-size:12px; cursor:pointer;">
             <input type="checkbox" id="mtlsCheck">
             <span>Enable Optional mTLS (Device Client CA)</span>
           </label>
-          <button class="sec" onclick="saveMtlsMode()">Save</button>
+          <button class="sec" id="saveMtlsBtn" onclick="saveMtlsMode()">Save</button>
         </div>
         <div class="muted" style="font-size:11px; margin-bottom:10px;">
           Requires Local HTTPS + server restart. Uses optional TLS handshake verification so QR pairing does not deadlock; paired devices can then enroll a client certificate via <code>POST /api/auth/client-cert</code>.
@@ -299,11 +300,22 @@ async function loadOverview() {
   document.getElementById('netModeSelect').value = data.network_mode || 'trusted_lan';
   document.getElementById('tlsModeSelect').value = data.tls_enabled ? 'true' : 'false';
   document.getElementById('mtlsCheck').checked = Boolean(data.mtls_enabled);
+  document.getElementById('mtlsCheck').disabled = !data.tls_enabled;
+  document.getElementById('saveMtlsBtn').disabled = !data.tls_enabled;
   document.getElementById('secServerId').textContent = data.server_id || '—';
   const ci = data.cert_info;
   document.getElementById('tlsCertHint').textContent = ci
     ? `SHA-256: ${ci.cert_sha256}`
     : 'No TLS cert generated.';
+  const liveProto = data.live_tls_enabled ? 'HTTPS' : 'HTTP';
+  const liveEl = document.getElementById('tlsLiveHint');
+  if (data.tls_restart_required) {
+    liveEl.style.color = 'var(--amber, #f59e0b)';
+    liveEl.textContent = `Live main listener: ${liveProto} (Restart server to apply saved protocol change)`;
+  } else {
+    liveEl.style.color = '';
+    liveEl.textContent = `Live main listener: ${liveProto}`;
+  }
 
   if (data.tunnel) renderOnlineStatus(data.tunnel);
 
@@ -427,6 +439,17 @@ function renderOnlineStatus(st) {
   } else if (status === 'starting') {
     badge.className = 'badge badge-warn';
     badge.textContent = 'Starting...';
+  } else if (status === 'online' && st.provider === 'tailcat') {
+    if (st.tailcat_path === 'direct') {
+      badge.className = 'badge badge-active';
+      badge.textContent = 'Online (Direct P2P)';
+    } else if (st.tailcat_path === 'relay') {
+      badge.className = 'badge badge-active';
+      badge.textContent = 'Online (Relay)';
+    } else {
+      badge.className = 'badge badge-warn';
+      badge.textContent = 'Ready (Waiting for device)';
+    }
   } else if (status === 'online') {
     badge.className = 'badge badge-active';
     badge.textContent = 'Online';
@@ -449,7 +472,13 @@ function renderOnlineStatus(st) {
   const tailcatLine = document.getElementById('tailcatStateLine');
   tailcatLine.style.display = tailcatActive ? 'block' : 'none';
   tailcatLine.textContent = tailcatActive
-    ? `Tailcat path: ${st.tailcat_path === 'direct' ? 'Direct P2P' : st.tailcat_path === 'relay' ? 'Relay' : st.running ? 'Waiting for device' : 'Offline'}`
+    ? (st.tailcat_path === 'direct'
+        ? 'Tailcat peer connected via Direct P2P'
+        : st.tailcat_path === 'relay'
+          ? 'Tailcat peer connected via encrypted DERP Relay'
+          : st.running
+            ? 'Tailcat sidecar ready — waiting for a paired phone to connect'
+            : 'Tailcat sidecar offline')
     : '';
 
   if (status === 'installing' || status === 'starting') {
@@ -743,7 +772,14 @@ async function saveMtlsMode() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mtls_enabled }),
   });
-  if (res.ok) { showToast('mTLS setting saved (restart server to apply)'); loadOverview(); }
+  if (res.ok) {
+    showToast('mTLS setting saved (restart server to apply)');
+    loadOverview();
+  } else {
+    const err = await res.json().catch(() => ({}));
+    showToast(err.detail || 'Could not update mTLS setting');
+    loadOverview();
+  }
 }
 
 async function regenTlsCert() {

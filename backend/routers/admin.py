@@ -260,6 +260,8 @@ async def admin_overview():
         "host": cfg_mod.SERVER_HOST,
         "network_mode": cfg_mod.NETWORK_MODE,
         "tls_enabled": cfg_mod.TLS_ENABLED,
+        "live_tls_enabled": cfg_mod.get_live_tls_enabled(),
+        "tls_restart_required": cfg_mod.TLS_ENABLED != cfg_mod.get_live_tls_enabled(),
         "remote_url": cfg_mod.REMOTE_URL,
         "strict_signed_auth": cfg_mod.STRICT_SIGNED_AUTH,
         "mtls_enabled": cfg_mod.MTLS_ENABLED,
@@ -469,12 +471,14 @@ async def admin_set_tls(payload: TlsModeRequest, request: Request):
     record_audit(
         "tls_mode_changed",
         target="https" if res["tls_enabled"] else "http",
-        details=f"sha256={cert_info['cert_sha256'][:16]}..." if cert_info else "",
+        details=f"sha256={cert_info['cert_sha256'][:16]}... mtls={res['mtls_enabled']}" if cert_info else f"mtls={res['mtls_enabled']}",
         request=request,
     )
     return {
         "status": "saved",
         "tls_enabled": res["tls_enabled"],
+        "mtls_enabled": res["mtls_enabled"],
+        "live_tls_enabled": cfg_mod.get_live_tls_enabled(),
         "cert_info": cert_info,
         "restart_required": True,
     }
@@ -697,6 +701,9 @@ def encode_pairing_token(payload: dict) -> str:
     tls_fp = str(payload.get("tls_fingerprint") or payload.get("cert_sha256") or "").strip()
     if tls_fp:
         compact["f"] = tls_fp
+        local_val = str(compact.get("l") or "").strip()
+        if local_val.lower().startswith("http://"):
+            compact["l"] = "https://" + local_val[7:]
     raw = json.dumps(compact, separators=(",", ":")).encode("utf-8")
     b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
     return f"NC1.{b64}"
@@ -735,9 +742,13 @@ async def admin_pair_device(payload: PairDeviceRequest, request: Request):
         raise HTTPException(status_code=400, detail=str(exc))
 
     ident = get_server_identity()
-    scheme = "https" if cfg_mod.TLS_ENABLED else "http"
+    # Always match the live main listener's TLS state rather than the incoming
+    # admin request scheme (the loopback admin port uses HTTP even when the
+    # network-facing main listener is running Local HTTPS).
+    live_tls = cfg_mod.get_live_tls_enabled()
+    scheme = "https" if live_tls else "http"
     local_url = f"{scheme}://{host_ip}:{SERVER_PORT}"
-    cert_info = ensure_tls_certificate() if cfg_mod.TLS_ENABLED else None
+    cert_info = ensure_tls_certificate() if live_tls else None
     tls_fp = cert_info["cert_sha256"] if cert_info else None
     payload_obj: dict = {
         "server_id": ident["server_id"],

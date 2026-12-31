@@ -46,6 +46,35 @@ type cacheEntry struct {
 	storedAt time.Time
 }
 
+// MapConfig bundles the DERP map URL and shared multi-region fallback cache so
+// both desktop Tailcat sidecar and Android Tailcat bridge resolve identical regions.
+type MapConfig struct {
+	URL   string
+	Cache *FallbackCache
+}
+
+var (
+	sharedCacheOnce sync.Once
+	sharedCache     *FallbackCache
+)
+
+// SharedFallbackCache returns a shared multi-region FallbackCache instance.
+func SharedFallbackCache() *FallbackCache {
+	sharedCacheOnce.Do(func() {
+		sharedCache = NewFallbackCache()
+	})
+	return sharedCache
+}
+
+// DefaultMapConfig returns the unified DERP map loader URL and multi-region
+// fallback cache used by both the desktop sidecar and Android bridge.
+func DefaultMapConfig() MapConfig {
+	return MapConfig{
+		URL:   DefaultDERPMapURL,
+		Cache: SharedFallbackCache(),
+	}
+}
+
 // NewFallbackCache creates a shared DERPMapCache seeded with the full
 // multi-region static fallback map.
 func NewFallbackCache() *FallbackCache {

@@ -124,32 +124,57 @@ class AudioStreamCache {
               await streamed.stream.drain<void>().catchError((_) {});
               return null;
             }
-            final activeSink = tmpFile.openWrite();
-            sink = activeSink;
-            int written = 0;
-            await for (final chunk in streamed.stream) {
+          final activeSink = tmpFile.openWrite();
+          sink = activeSink;
+          int written = 0;
+          StreamSubscription<List<int>>? sub;
+          var aborted = false;
+          final transferDone = Completer<void>();
+          sub = streamed.stream.listen(
+            (chunk) {
+              if (aborted) return;
               if (isCancelled?.call() == true) {
-                await activeSink.close();
-                sink = null;
-                if (await tmpFile.exists()) await tmpFile.delete();
-                return null;
+                aborted = true;
+                unawaited(sub?.cancel().catchError((_) {}));
+                if (!transferDone.isCompleted) transferDone.complete();
+                return;
               }
               written += chunk.length;
               if (written > maxFileBytes) {
-                await activeSink.close();
-                sink = null;
-                if (await tmpFile.exists()) await tmpFile.delete();
-                return null;
+                aborted = true;
+                unawaited(sub?.cancel().catchError((_) {}));
+                if (!transferDone.isCompleted) transferDone.complete();
+                return;
               }
               activeSink.add(chunk);
-            }
-            await activeSink.flush();
+            },
+            onError: (Object err, StackTrace st) {
+              aborted = true;
+              if (!transferDone.isCompleted) transferDone.completeError(err, st);
+            },
+            onDone: () {
+              if (!transferDone.isCompleted) transferDone.complete();
+            },
+            cancelOnError: true,
+          );
+          try {
+            await transferDone.future;
+          } finally {
+            await sub.cancel().catchError((_) {});
+          }
+          if (aborted) {
             await activeSink.close();
             sink = null;
-            if (written <= 0) {
-              if (await tmpFile.exists()) await tmpFile.delete();
-              return null;
-            }
+            if (await tmpFile.exists()) await tmpFile.delete();
+            return null;
+          }
+          await activeSink.flush();
+          await activeSink.close();
+          sink = null;
+          if (written <= 0) {
+            if (await tmpFile.exists()) await tmpFile.delete();
+            return null;
+          }
             if (await finalFile.exists()) {
               await finalFile.delete();
             }

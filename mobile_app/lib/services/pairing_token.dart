@@ -52,6 +52,20 @@ class PairingTokenParser {
     return uri.scheme == 'http' || uri.scheme == 'https';
   }
 
+  static String _normalizeLocalUrlForFingerprint(
+    String localUrl,
+    String tlsFingerprint,
+  ) {
+    final cleanUrl = localUrl.trim();
+    if (cleanUrl.isEmpty || tlsFingerprint.trim().isEmpty) return cleanUrl;
+    final uri = Uri.tryParse(cleanUrl);
+    if (uri == null || !uri.hasAuthority) return cleanUrl;
+    if (uri.scheme.toLowerCase() == 'http') {
+      return uri.replace(scheme: 'https').toString();
+    }
+    return cleanUrl;
+  }
+
   static PairingPayload parse(String input) {
     final raw = input.trim();
     if (raw.isEmpty) {
@@ -81,7 +95,11 @@ class PairingTokenParser {
         throw const PairingTokenException(_invalidMsg);
       }
       final token = (data['t'] ?? '').toString().trim();
-      final localUrl = (data['l'] ?? '').toString().trim();
+      final tlsFingerprint = (data['f'] ?? '').toString().trim();
+      final localUrl = _normalizeLocalUrlForFingerprint(
+        (data['l'] ?? '').toString().trim(),
+        tlsFingerprint,
+      );
       final remoteUrl = (data['r'] ?? '').toString().trim();
       final tailcatAddress = (data['tc'] ?? '').toString().trim();
       if (token.isEmpty ||
@@ -97,7 +115,7 @@ class PairingTokenParser {
         remoteUrl: remoteUrl,
         syncPointerUrl: (data['p'] ?? '').toString().trim(),
         syncKey: (data['k'] ?? '').toString().trim(),
-        tlsFingerprint: (data['f'] ?? '').toString().trim(),
+        tlsFingerprint: tlsFingerprint,
         device: (data['d'] ?? 'Device').toString().trim(),
         role: (data['o'] ?? 'admin').toString().trim(),
         profileId: (data['i'] ?? '').toString().trim(),
@@ -123,9 +141,14 @@ class PairingTokenParser {
       }
 
       final token = (data['token'] ?? '').toString().trim();
-      final localUrl = (data['local_url'] ?? data['url'] ?? '')
-          .toString()
-          .trim();
+      final tlsFingerprint =
+          (data['tls_fingerprint'] ?? data['cert_sha256'] ?? '')
+              .toString()
+              .trim();
+      final localUrl = _normalizeLocalUrlForFingerprint(
+        (data['local_url'] ?? data['url'] ?? '').toString().trim(),
+        tlsFingerprint,
+      );
       final remoteUrl = (data['remote_url'] ?? '').toString().trim();
       final tailcatAddress = (data['tc'] ?? data['tailcat_address'] ?? '')
           .toString()
@@ -143,9 +166,7 @@ class PairingTokenParser {
         remoteUrl: remoteUrl,
         syncPointerUrl: (data['sync_pointer_url'] ?? '').toString().trim(),
         syncKey: (data['sync_key'] ?? '').toString().trim(),
-        tlsFingerprint: (data['tls_fingerprint'] ?? data['cert_sha256'] ?? '')
-            .toString()
-            .trim(),
+        tlsFingerprint: tlsFingerprint,
         device: (data['device'] ?? 'Device').toString().trim(),
         role: (data['role'] ?? 'admin').toString().trim(),
         profileId: (data['i'] ?? data['profile_id'] ?? '').toString().trim(),

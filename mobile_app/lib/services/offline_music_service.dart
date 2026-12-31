@@ -413,7 +413,7 @@ class OfflineMusicService extends ChangeNotifier {
 
           String coverPath = '';
           try {
-            final covRes = await api.httpClient
+            final covRes = await api.mediaHttpClient
                 .get(
                   Uri.parse(api.musicCoverUrl(tid)),
                   headers: api.authHeaders,

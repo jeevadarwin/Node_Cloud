@@ -23,6 +23,7 @@ class TailcatPathInfo {
 abstract interface class TailcatForwarder {
   Future<int?> start(String address, int remotePort);
   Future<void> stop();
+  Future<bool> reconnect();
   int get status;
   bool get available;
   Future<TailcatPathInfo> getPathInfo();
@@ -37,6 +38,8 @@ class NoopTailcatForwarder implements TailcatForwarder {
   Future<int?> start(String address, int remotePort) async => null;
   @override
   Future<void> stop() async {}
+  @override
+  Future<bool> reconnect() async => false;
   @override
   Future<TailcatPathInfo> getPathInfo() async =>
       const TailcatPathInfo(running: false, path: 'offline');
@@ -57,6 +60,7 @@ class MockTailcatForwarder implements TailcatForwarder {
   int remotePort = 0;
   int starts = 0;
   int stops = 0;
+  int reconnects = 0;
   bool running = false;
   @override
   bool get available => true;
@@ -75,6 +79,17 @@ class MockTailcatForwarder implements TailcatForwarder {
   Future<void> stop() async {
     stops++;
     running = false;
+  }
+
+  @override
+  Future<bool> reconnect() async {
+    reconnects++;
+    if (address.isEmpty || remotePort <= 0) {
+      return false;
+    }
+    await stop();
+    await start(address, remotePort);
+    return true;
   }
 
   @override

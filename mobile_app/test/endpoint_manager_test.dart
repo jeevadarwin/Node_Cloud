@@ -288,4 +288,59 @@ void main() {
       em.dispose();
     },
   );
+
+  test(
+    'CloudApiClient saveUrl updates active URL immediately and uses separate media pool from API pool',
+    () async {
+      final api = CloudApiClient(
+        baseUrl: 'http://192.168.1.50:8000',
+      );
+      // Production clients expose two distinct HTTP pools so media traffic never starves probes.
+      expect(identical(api.httpClient, api.mediaHttpClient), isFalse);
+
+      var notifiedUrls = <String>[];
+      api.endpointManager.addListener(() {
+        notifiedUrls.add(api.baseUrl);
+      });
+
+      final em = EndpointManager(
+        localBaseUrl: 'http://192.168.1.50:8000',
+        expectedServerId: 'srv-url-update',
+        isOnWifiFn: () async => true,
+        bindWifiFn: () async => true,
+        unbindNetworkFn: () async {},
+        clientFactory: () => MockClient((req) async {
+          if (req.url.scheme == 'https' &&
+              req.url.host == '192.168.1.50' &&
+              req.url.path == '/api/health') {
+            return http.Response(
+              jsonEncode({'ok': true, 'server_id': 'srv-url-update'}),
+              200,
+            );
+          }
+          return http.Response('wrong scheme', 400);
+        }),
+      );
+      final apiWithMock = CloudApiClient(endpointManager: em);
+      String observedBannerBaseUrl = apiWithMock.baseUrl;
+      em.addListener(() {
+        observedBannerBaseUrl = apiWithMock.baseUrl;
+      });
+
+      await apiWithMock.saveUrl('https://192.168.1.50:8000', refresh: true);
+      expect(apiWithMock.baseUrl, 'https://192.168.1.50:8000');
+      expect(observedBannerBaseUrl, 'https://192.168.1.50:8000');
+      expect(em.routeMode, RouteMode.lan);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('server_base_url'), 'https://192.168.1.50:8000');
+      expect(
+        prefs.getString('nodecloud_local_base_url'),
+        'https://192.168.1.50:8000',
+      );
+
+      api.httpClient.close();
+      api.mediaHttpClient.close();
+      em.dispose();
+    },
+  );
 }

@@ -323,7 +323,7 @@ Future<void> showServerConfigDialog({
   );
   if (ok == true) {
     if (ctrl.text.trim().isNotEmpty) {
-      await api.saveUrl(ctrl.text);
+      await api.saveUrl(ctrl.text, refresh: true);
     }
     await api.saveToken(tokenCtrl.text);
     await onSaved();

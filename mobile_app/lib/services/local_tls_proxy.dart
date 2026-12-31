@@ -288,7 +288,42 @@ class LocalTlsProxy {
         }
       }
 
-      await upstreamRes.stream.pipe(req.response);
+      StreamSubscription<List<int>>? sub;
+      final done = Completer<void>();
+      var clientClosed = false;
+      req.response.done.whenComplete(() async {
+        clientClosed = true;
+        await sub?.cancel().catchError((_) {});
+        if (!done.isCompleted) done.complete();
+      });
+      sub = upstreamRes.stream.listen(
+        (chunk) {
+          if (clientClosed) return;
+          try {
+            req.response.add(chunk);
+          } catch (_) {
+            clientClosed = true;
+            unawaited(sub?.cancel().catchError((_) {}));
+            if (!done.isCompleted) done.complete();
+          }
+        },
+        onError: (Object err, StackTrace st) {
+          if (!done.isCompleted) done.completeError(err, st);
+        },
+        onDone: () {
+          if (!done.isCompleted) done.complete();
+        },
+        cancelOnError: true,
+      );
+      try {
+        await done.future;
+        if (!clientClosed) {
+          await req.response.flush().catchError((_) {});
+        }
+        await req.response.close().catchError((_) {});
+      } finally {
+        await sub.cancel().catchError((_) {});
+      }
     } catch (_) {
       try {
         req.response.statusCode = HttpStatus.badGateway;

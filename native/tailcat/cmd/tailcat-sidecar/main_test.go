@@ -154,3 +154,17 @@ func TestPinnedRegionMissingFromLiveMapFallsBackSafely(t *testing.T) {
 		t.Fatalf("expected warning when unknown region ID triggers fallback")
 	}
 }
+
+func TestDesktopSidecarUsesSharedDERPConfig(t *testing.T) {
+	defCfg := derp.DefaultMapConfig()
+	srv := newTailcatServer(serverStartConfig{
+		Key:          key.NewNode(),
+		PresharedKey: tailcat.NewPresharedKey(),
+	}, 0, nil)
+	if srv.DERPMapURL != defCfg.URL {
+		t.Fatalf("expected DERPMapURL %q, got %q", defCfg.URL, srv.DERPMapURL)
+	}
+	if srv.DERPMapCache != defCfg.Cache {
+		t.Fatal("expected desktop Tailcat sidecar to use shared multi-region FallbackCache")
+	}
+}

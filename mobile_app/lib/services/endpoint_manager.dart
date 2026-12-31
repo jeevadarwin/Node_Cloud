@@ -48,6 +48,8 @@ class EndpointManager extends ChangeNotifier {
   RouteMode _routeMode = RouteMode.lan;
   int? _lastLatencyMs;
   bool _isSwitching = false;
+  bool _probingTailcat = false;
+  int _refreshEpoch = 0;
   Future<RouteMode>? _inFlightRefresh;
   Timer? _lanMonitorTimer;
   bool _channelInitialized = false;
@@ -106,6 +108,7 @@ class EndpointManager extends ChangeNotifier {
 
   String get activeBaseUrl => _activeBaseUrl;
   RouteMode get routeMode => _routeMode;
+  bool get isOnlineRoute => _routeMode != RouteMode.offline;
   int? get lastLatencyMs => _lastLatencyMs;
   bool get isSwitching => _isSwitching;
   Future<bool> get isWifiAvailable => _isOnWifi();
@@ -137,6 +140,27 @@ class EndpointManager extends ChangeNotifier {
 
   static String _normalizeUrl(String url) =>
       url.trim().replaceAll(RegExp(r'/+$'), '');
+
+  /// Returns true when [url] points to an RFC1918 private LAN/hotspot,
+  /// link-local, mDNS `.local`, or loopback host suitable for local probing
+  /// even when Android reports cellular/Mobile Hotspot rather than Wi-Fi client mode.
+  static bool isPrivateLanUrl(String url) {
+    final uri = Uri.tryParse(_normalizeUrl(url));
+    if (uri == null || uri.host.isEmpty) return false;
+    final host = uri.host.trim().toLowerCase();
+    if (host == 'localhost' || host.endsWith('.local')) return true;
+    final addr = InternetAddress.tryParse(host);
+    if (addr == null || addr.type != InternetAddressType.IPv4) return false;
+    final raw = addr.rawAddress;
+    final b0 = raw[0];
+    final b1 = raw[1];
+    if (b0 == 127 || b0 == 10) return true;
+    if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;
+    if (b0 == 192 && b1 == 168) return true;
+    if (b0 == 169 && b1 == 254) return true;
+    if (b0 == 100 && b1 >= 64 && b1 <= 127) return true;
+    return false;
+  }
 
   static String _usableRemoteUrl(String url) {
     final clean = _normalizeUrl(url);
@@ -464,13 +488,50 @@ class EndpointManager extends ChangeNotifier {
     if (!restart && !notRunning) {
       return;
     }
-    if (restart || tailcatForwarder.status == 0) {
-      await tailcatForwarder.stop();
+    if (restart && !notRunning) {
+      try {
+        if (await tailcatForwarder.reconnect().timeout(
+          const Duration(seconds: 3),
+        )) {
+          return;
+        }
+      } catch (_) {}
     }
-    tailcatLocalPort = await tailcatForwarder.start(
-      tailcatAddress,
-      _serverPortFromLocalUrl(),
-    );
+    if (restart || tailcatForwarder.status == 0) {
+      try {
+        await tailcatForwarder.stop().timeout(const Duration(seconds: 3));
+      } catch (_) {}
+    }
+    try {
+      tailcatLocalPort = await tailcatForwarder
+          .start(tailcatAddress, _serverPortFromLocalUrl())
+          .timeout(const Duration(seconds: 4));
+    } catch (_) {
+      tailcatLocalPort = null;
+    }
+  }
+
+  Future<bool> reconnectTailcat() async {
+    if (kIsWeb ||
+        !tailcatAddress.startsWith('tc') ||
+        !tailcatForwarder.available) {
+      return false;
+    }
+    await _ensureTailcatForwarderReady(restart: true);
+    final onlineBase = onlineBaseUrl;
+    if (onlineBase.isEmpty) {
+      return false;
+    }
+    final probe = await _probeHealth(onlineBase, onlineTimeout);
+    if (probe.ok) {
+      _activeBaseUrl = onlineBase;
+      _routeMode = RouteMode.online;
+      _lastLatencyMs = probe.latencyMs;
+      await refreshTailcatPathInfo();
+      notifyListeners();
+      return true;
+    }
+    return false;
   }
 
   Future<RouteMode> refreshRouteOnResume() {
@@ -482,20 +543,33 @@ class EndpointManager extends ChangeNotifier {
 
   Future<RouteMode> refreshRoute({bool force = false}) {
     final existing = _inFlightRefresh;
-    if (existing != null) {
+    // Allow forced refreshes (and Auto-mode LAN recovery) to preempt a slow
+    // in-flight Tailcat dial/restart rather than stalling behind it.
+    if (existing != null && !(force && _probingTailcat)) {
       return existing;
     }
-    final fut = _doRefreshRoute(force: force).whenComplete(() {
-      _inFlightRefresh = null;
+    final epoch = ++_refreshEpoch;
+    late final Future<RouteMode> fut;
+    fut = _doRefreshRoute(force: force, epoch: epoch).whenComplete(() {
+      if (identical(_inFlightRefresh, fut)) {
+        _inFlightRefresh = null;
+      }
     });
     _inFlightRefresh = fut;
     return fut;
   }
 
-  Future<RouteMode> _doRefreshRoute({bool force = false}) async {
+  Future<RouteMode> _doRefreshRoute({
+    bool force = false,
+    int? epoch,
+  }) async {
+    final myEpoch = epoch ?? ++_refreshEpoch;
+    bool isStale() => myEpoch != _refreshEpoch;
+
     if (kIsWeb) {
       _activeBaseUrl = Uri.base.origin;
       final probe = await _probeHealth(_activeBaseUrl, onlineTimeout);
+      if (isStale()) return _routeMode;
       _routeMode = probe.ok ? RouteMode.lan : RouteMode.offline;
       _lastLatencyMs = probe.ok ? probe.latencyMs : null;
       notifyListeners();
@@ -508,36 +582,42 @@ class EndpointManager extends ChangeNotifier {
     try {
       if (routePreference == RoutePreference.onlineOnly) {
         await _unbindNetwork();
-        await _ensureTailcatForwarderReady();
-        var onlineBase = onlineBaseUrl;
-        if (onlineBase.isNotEmpty) {
-          final probe = await _probeHealth(onlineBase, onlineTimeout);
-          if (probe.ok) {
-            _activeBaseUrl = onlineBase;
-            _routeMode = RouteMode.online;
-            _lastLatencyMs = probe.latencyMs;
-            await refreshTailcatPathInfo();
-            return _routeMode;
-          }
-          if ((force ||
-                  _routeMode == RouteMode.offline ||
-                  tailcatForwarder.status == 0) &&
-              tailcatAddress.startsWith('tc') &&
-              tailcatForwarder.available) {
-            await _ensureTailcatForwarderReady(restart: true);
-            onlineBase = onlineBaseUrl;
-            if (onlineBase.isNotEmpty) {
-              final retryProbe = await _probeHealth(onlineBase, onlineTimeout);
-              if (retryProbe.ok) {
-                _activeBaseUrl = onlineBase;
-                _routeMode = RouteMode.online;
-                _lastLatencyMs = retryProbe.latencyMs;
-                await refreshTailcatPathInfo();
-                return _routeMode;
+        _probingTailcat = true;
+        try {
+          await _ensureTailcatForwarderReady();
+          if (isStale()) return _routeMode;
+          var onlineBase = onlineBaseUrl;
+          if (onlineBase.isNotEmpty) {
+            final probe = await _probeHealth(onlineBase, onlineTimeout);
+            if (isStale()) return _routeMode;
+            if (probe.ok) {
+              _activeBaseUrl = onlineBase;
+              _routeMode = RouteMode.online;
+              _lastLatencyMs = probe.latencyMs;
+              await refreshTailcatPathInfo();
+              return _routeMode;
+            }
+            if (tailcatAddress.startsWith('tc') && tailcatForwarder.available) {
+              await _ensureTailcatForwarderReady(restart: true);
+              if (isStale()) return _routeMode;
+              onlineBase = onlineBaseUrl;
+              if (onlineBase.isNotEmpty) {
+                final retryProbe = await _probeHealth(onlineBase, onlineTimeout);
+                if (isStale()) return _routeMode;
+                if (retryProbe.ok) {
+                  _activeBaseUrl = onlineBase;
+                  _routeMode = RouteMode.online;
+                  _lastLatencyMs = retryProbe.latencyMs;
+                  await refreshTailcatPathInfo();
+                  return _routeMode;
+                }
               }
             }
           }
+        } finally {
+          _probingTailcat = false;
         }
+        if (isStale()) return _routeMode;
         if (onlineBaseUrl.isNotEmpty) {
           _activeBaseUrl = onlineBaseUrl;
         } else {
@@ -548,11 +628,13 @@ class EndpointManager extends ChangeNotifier {
         return _routeMode;
       }
 
-      // Auto or LAN Only: try LAN when localBaseUrl is configured
+      // Auto or LAN Only: probe localBaseUrl when on Wi-Fi OR when it is a
+      // private/hotspot LAN address (Mobile Hotspot reports cellular, not Wi-Fi).
       final wifiAvailable = await _isOnWifi();
       final shouldTryLan =
           localBaseUrl.isNotEmpty &&
           (wifiAvailable ||
+              isPrivateLanUrl(localBaseUrl) ||
               routePreference == RoutePreference.lanOnly ||
               tailcatAddress.isEmpty);
 
@@ -561,6 +643,7 @@ class EndpointManager extends ChangeNotifier {
           await _bindWifi();
         }
         final lanProbe = await _probeHealth(localBaseUrl, lanTimeout);
+        if (isStale()) return _routeMode;
         if (lanProbe.ok) {
           _activeBaseUrl = localBaseUrl;
           _routeMode = RouteMode.lan;
@@ -575,45 +658,53 @@ class EndpointManager extends ChangeNotifier {
       if (routePreference == RoutePreference.auto &&
           (onlineBaseUrl.isNotEmpty || tailcatAddress.startsWith('tc'))) {
         await _unbindNetwork();
-        await _ensureTailcatForwarderReady();
-        var onlineBase = onlineBaseUrl;
-        if (onlineBase.isNotEmpty) {
-          final onlineProbe = await _probeHealth(onlineBase, onlineTimeout);
-          if (onlineProbe.ok) {
-            _activeBaseUrl = onlineBase;
-            _routeMode = RouteMode.online;
-            _lastLatencyMs = onlineProbe.latencyMs;
-            await refreshTailcatPathInfo();
-            return _routeMode;
-          }
-          if ((force ||
-                  _routeMode == RouteMode.offline ||
-                  tailcatForwarder.status == 0) &&
-              tailcatAddress.startsWith('tc') &&
-              tailcatForwarder.available) {
-            await _ensureTailcatForwarderReady(restart: true);
-            onlineBase = onlineBaseUrl;
-            if (onlineBase.isNotEmpty) {
-              final retryProbe = await _probeHealth(onlineBase, onlineTimeout);
-              if (retryProbe.ok) {
-                _activeBaseUrl = onlineBase;
-                _routeMode = RouteMode.online;
-                _lastLatencyMs = retryProbe.latencyMs;
-                await refreshTailcatPathInfo();
-                return _routeMode;
+        _probingTailcat = true;
+        try {
+          await _ensureTailcatForwarderReady();
+          if (isStale()) return _routeMode;
+          var onlineBase = onlineBaseUrl;
+          if (onlineBase.isNotEmpty) {
+            final onlineProbe = await _probeHealth(onlineBase, onlineTimeout);
+            if (isStale()) return _routeMode;
+            if (onlineProbe.ok) {
+              _activeBaseUrl = onlineBase;
+              _routeMode = RouteMode.online;
+              _lastLatencyMs = onlineProbe.latencyMs;
+              await refreshTailcatPathInfo();
+              return _routeMode;
+            }
+            if (tailcatAddress.startsWith('tc') && tailcatForwarder.available) {
+              await _ensureTailcatForwarderReady(restart: true);
+              if (isStale()) return _routeMode;
+              onlineBase = onlineBaseUrl;
+              if (onlineBase.isNotEmpty) {
+                final retryProbe = await _probeHealth(onlineBase, onlineTimeout);
+                if (isStale()) return _routeMode;
+                if (retryProbe.ok) {
+                  _activeBaseUrl = onlineBase;
+                  _routeMode = RouteMode.online;
+                  _lastLatencyMs = retryProbe.latencyMs;
+                  await refreshTailcatPathInfo();
+                  return _routeMode;
+                }
               }
             }
           }
+        } finally {
+          _probingTailcat = false;
         }
       }
 
+      if (isStale()) return _routeMode;
       _routeMode = RouteMode.offline;
       _lastLatencyMs = null;
       return _routeMode;
     } finally {
-      _isSwitching = false;
-      _syncLanMonitorTimer();
-      notifyListeners();
+      if (!isStale()) {
+        _isSwitching = false;
+        _syncLanMonitorTimer();
+        notifyListeners();
+      }
     }
   }
 

@@ -303,11 +303,11 @@ class SettingsScreen extends StatelessWidget {
               ctrl.dispose();
               if (saved == null) return;
               if (isLocal) {
-                await em.saveConfig(localUrl: saved);
+                await api.saveUrl(saved, refresh: true);
               } else {
                 await em.saveConfig(remoteUrl: saved);
+                await em.refreshRoute(force: true);
               }
-              await em.refreshRoute(force: true);
             }
 
             return Container(

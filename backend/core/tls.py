@@ -46,10 +46,18 @@ def compute_cert_sha256(cert: x509.Certificate) -> str:
     return hashlib.sha256(der).hexdigest().upper()
 
 
+_CERT_INFO_CACHE: dict[tuple[str, int, int], dict] = {}
+
+
 def get_cert_info(cert_path: Path = CERT_PATH) -> Optional[dict]:
     if not cert_path.exists():
         return None
     try:
+        st = cert_path.stat()
+        cache_key = (str(cert_path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+        cached = _CERT_INFO_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
         cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
         sans: list[str] = []
         try:
@@ -61,13 +69,15 @@ def get_cert_info(cert_path: Path = CERT_PATH) -> Optional[dict]:
                     sans.append(f"IP:{name.value}")
         except x509.ExtensionNotFound:
             pass
-        return {
+        info = {
             "cert_path": str(cert_path),
             "cert_sha256": compute_cert_sha256(cert),
             "sans": sans,
             "not_before": cert.not_valid_before_utc.isoformat(),
             "not_after": cert.not_valid_after_utc.isoformat(),
         }
+        _CERT_INFO_CACHE[cache_key] = dict(info)
+        return info
     except Exception:
         return None
 

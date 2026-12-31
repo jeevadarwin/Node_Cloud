@@ -738,6 +738,28 @@ def index_media_file(
             conn.close()
 
 
+_WARNED_UNAVAILABLE_SCAN_DRIVES: set[str] = set()
+
+
+def _resolve_available_drive_root(drive: str, raw_path: str) -> Optional[Path]:
+    warn_key = f"{drive}:{raw_path}"
+    try:
+        root = Path(raw_path)
+        if not root.exists() or not root.is_dir():
+            if warn_key not in _WARNED_UNAVAILABLE_SCAN_DRIVES:
+                _WARNED_UNAVAILABLE_SCAN_DRIVES.add(warn_key)
+                print(f"[WARN] Skipping unavailable drive '{drive}' ({raw_path})")
+            return None
+        resolved = root.resolve()
+        _WARNED_UNAVAILABLE_SCAN_DRIVES.discard(warn_key)
+        return resolved
+    except OSError as exc:
+        if warn_key not in _WARNED_UNAVAILABLE_SCAN_DRIVES:
+            _WARNED_UNAVAILABLE_SCAN_DRIVES.add(warn_key)
+            print(f"[WARN] Skipping unreadable drive '{drive}' ({raw_path}): {exc}")
+        return None
+
+
 def scan_all_drives() -> int:
     """Walk all configured drives, index new/changed media, and prune deleted/excluded entries."""
     indexed_count = 0
@@ -746,10 +768,9 @@ def scan_all_drives() -> int:
     photo_skip = SKIP_SCAN_DIRS | CACHE_SUBDIR_NAMES
 
     for drive, raw_path in DRIVES.items():
-        root = Path(raw_path)
-        if not root.exists():
+        root = _resolve_available_drive_root(drive, raw_path)
+        if root is None:
             continue
-        root = root.resolve()
 
         # Keep videos explicitly added from other folders in the Media catalog.
         # They are indexed on demand by /api/videos/add-existing and should not
@@ -1169,10 +1190,9 @@ def scan_all_music() -> int:
     count = 0
     music_skip = SKIP_SCAN_DIRS | {"ringtones", "notifications", "alarms", ".nodecloud_trash", ".nodecloud_uploads"}
     for drive, raw_path in DRIVES.items():
-        root = Path(raw_path)
-        if not root.exists():
+        root = _resolve_available_drive_root(drive, raw_path)
+        if root is None:
             continue
-        root = root.resolve()
         seen_paths: set[str] = set()
 
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -1385,12 +1405,15 @@ def scan_all_videos() -> int:
     """Scan only the top-level Media folder on all configured drives for video files."""
     count = 0
     for drive, raw_path in DRIVES.items():
-        root = Path(raw_path)
-        if not root.exists():
+        root = _resolve_available_drive_root(drive, raw_path)
+        if root is None:
             continue
-        root = root.resolve()
         media_root = root / "Media"
-        media_root.mkdir(parents=True, exist_ok=True)
+        try:
+            media_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(f"[WARN] Could not prepare Media directory on '{drive}': {exc}")
+            continue
         seen_paths: set[str] = set()
 
         for dirpath, dirnames, filenames in os.walk(media_root, followlinks=False):

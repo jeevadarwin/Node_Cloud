@@ -18,10 +18,10 @@ LOGS_DIR = DATA_DIR / "logs"
 for _d in (DATA_DIR, USER_DATA_DIR, BACKUPS_DIR, CACHE_DIR, LOGS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-CONFIG_PATH = USER_DATA_DIR / "config.json"
+CONFIG_PATH = Path(os.environ["SERVER_CONFIG_PATH"]).expanduser() if os.environ.get("SERVER_CONFIG_PATH") else (USER_DATA_DIR / "config.json")
 DEFAULT_RATHOLE_CONFIG_PATH = USER_DATA_DIR / "rathole_client.toml"
-SECRET_PATH = USER_DATA_DIR / "server_secret.json"
-DB_PATH = USER_DATA_DIR / "media.db"
+SECRET_PATH = Path(os.environ["SERVER_SECRET_PATH"]).expanduser() if os.environ.get("SERVER_SECRET_PATH") else (USER_DATA_DIR / "server_secret.json")
+DB_PATH = Path(os.environ["SERVER_DB_PATH"]).expanduser() if os.environ.get("SERVER_DB_PATH") else (USER_DATA_DIR / "media.db")
 CERTS_DIR = USER_DATA_DIR / "certs"
 CERT_PATH = CERTS_DIR / "server.crt"
 KEY_PATH = CERTS_DIR / "server.key"
@@ -256,6 +256,15 @@ def _load_server_config() -> tuple[str, int, str, bool, str, bool, bool, dict[st
                 strict_signed_auth = bool(cfg.get("strict_signed_auth"))
             if not mtls_env and "mtls_enabled" in cfg:
                 mtls_enabled = bool(cfg.get("mtls_enabled"))
+            if not tls_enabled and mtls_enabled:
+                print("[WARN] Contradictory config (tls_enabled=false with mtls_enabled=true); disabling mTLS automatically.")
+                mtls_enabled = False
+                if isinstance(cfg, dict) and cfg.get("mtls_enabled"):
+                    cfg["mtls_enabled"] = False
+                    try:
+                        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+                    except OSError:
+                        pass
             if not host and isinstance(cfg.get("host"), str) and cfg["host"].strip():
                 host = cfg["host"].strip()
             if cfg.get("port") is not None:
@@ -291,6 +300,9 @@ def _load_server_config() -> tuple[str, int, str, bool, str, bool, bool, dict[st
         except Exception as exc:
             print(f"[WARN] Failed to load {cfg_path}: {exc}")
 
+    if not tls_enabled and mtls_enabled:
+        print("[WARN] Contradictory environment config (tls_enabled=false with mtls_enabled=true); disabling mTLS.")
+        mtls_enabled = False
     if network_mode not in {"trusted_lan", "localhost_only"}:
         network_mode = "localhost_only" if host == "127.0.0.1" else "trusted_lan"
 
@@ -347,6 +359,18 @@ def _load_server_config() -> tuple[str, int, str, bool, str, bool, bool, dict[st
     URL_SYNC_CONFIG,
 ) = _load_server_config()
 PERSISTED_REMOTE_URL = REMOTE_URL
+LIVE_TLS_ENABLED: Optional[bool] = None
+
+
+def set_live_tls_enabled(enabled: Optional[bool]) -> None:
+    """Record the TLS mode of the currently running main listener (None resets to config)."""
+    global LIVE_TLS_ENABLED
+    LIVE_TLS_ENABLED = None if enabled is None else bool(enabled)
+
+
+def get_live_tls_enabled() -> bool:
+    """Return the active main listener's TLS state (falling back to TLS_ENABLED when unset)."""
+    return bool(TLS_ENABLED) if LIVE_TLS_ENABLED is None else bool(LIVE_TLS_ENABLED)
 
 
 def get_cors_allowed_origins() -> list[str]:
@@ -548,6 +572,8 @@ def set_network_security_config(
         cfg["strict_signed_auth"] = STRICT_SIGNED_AUTH
 
     if mtls_enabled is not None:
+        if bool(mtls_enabled) and not TLS_ENABLED:
+            raise ValueError("mTLS requires Local HTTPS (tls_enabled=true) to be enabled first.")
         MTLS_ENABLED = bool(mtls_enabled)
         cfg["mtls_enabled"] = MTLS_ENABLED
 
@@ -655,8 +681,8 @@ def set_url_sync_config(
 
 
 def set_tls_enabled(enabled: bool, cfg_path: Optional[Path] = None) -> dict:
-    """Persist tls_enabled boolean in config.json."""
-    global TLS_ENABLED
+    """Persist tls_enabled boolean in config.json (and auto-disable mTLS when TLS is turned off)."""
+    global TLS_ENABLED, MTLS_ENABLED
     target_cfg = cfg_path or CONFIG_PATH
     cfg: dict = {}
     if target_cfg.exists():
@@ -664,11 +690,14 @@ def set_tls_enabled(enabled: bool, cfg_path: Optional[Path] = None) -> dict:
             cfg = json.loads(target_cfg.read_text(encoding="utf-8"))
         except Exception:
             cfg = {}
-    cfg["tls_enabled"] = bool(enabled)
+    TLS_ENABLED = bool(enabled)
+    cfg["tls_enabled"] = TLS_ENABLED
+    if not TLS_ENABLED and (MTLS_ENABLED or cfg.get("mtls_enabled")):
+        MTLS_ENABLED = False
+        cfg["mtls_enabled"] = False
     target_cfg.parent.mkdir(parents=True, exist_ok=True)
     target_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    TLS_ENABLED = bool(enabled)
-    return {"tls_enabled": TLS_ENABLED}
+    return {"tls_enabled": TLS_ENABLED, "mtls_enabled": MTLS_ENABLED}
 
 
 def set_network_mode(mode: str, cfg_path: Optional[Path] = None) -> dict:

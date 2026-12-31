@@ -137,3 +137,96 @@ def test_server_controller_start_stop_restart_with_null_stdio(isolated_env):
         sys.stdout, sys.stderr = orig_out, orig_err
 
     assert "running" in states and "stopped" in states
+
+
+def _free_port_pair() -> int:
+    for _ in range(30):
+        base = _free_port()
+        if not is_port_in_use(base) and not is_port_in_use(base + 1):
+            return base
+    raise RuntimeError("Could not find free port pair")
+
+
+def test_server_controller_tls_restart_closes_admin_listener_and_no_duplicate_logs(
+    isolated_env, caplog, monkeypatch
+):
+    import logging
+    import uuid
+    import backend.core.config as cfg_mod
+
+    isolated_env["cfg_path"].write_text('{"tls_enabled": true}', encoding="utf-8")
+    test_log = isolated_env["tmp_path"] / "tray_restart_test.log"
+    monkeypatch.setattr(tray, "SERVER_LOG_PATH", test_log)
+    monkeypatch.setattr(cfg_mod, "SERVER_LOG_PATH", test_log)
+
+    port = _free_port_pair()
+    admin_port = port + 1
+
+    ctrl = tray.ServerController(
+        mutex_name=f"Local\\NodeCloudTestTrayTlsRestart_{port}",
+        host_override="127.0.0.1",
+        port_override=port,
+    )
+    try:
+        caplog.set_level(logging.INFO)
+        assert ctrl.start(wait_timeout=10.0) is True
+        assert ctrl.state == "running"
+        assert is_port_in_use(port) is True
+        assert is_port_in_use(admin_port) is True
+
+        # Keep-alive clients against both HTTPS primary and HTTP loopback admin listeners.
+        with httpx.Client(verify=False, timeout=4.0) as tls_client:
+            r_tls = tls_client.get(f"https://127.0.0.1:{port}/api/ping")
+            assert r_tls.status_code == 200
+            assert r_tls.json()["ok"] is True
+
+        with httpx.Client(timeout=4.0) as admin_client:
+            r_adm = admin_client.get(f"http://127.0.0.1:{admin_port}/api/ping")
+            assert r_adm.status_code == 200
+            assert r_adm.json()["ok"] is True
+
+        # In-process restarts must cleanly stop BOTH listeners and free port + 1.
+        for _ in range(2):
+            assert ctrl.restart() is True
+            assert ctrl.state == "running"
+            assert is_port_in_use(port) is True
+            assert is_port_in_use(admin_port) is True
+            r_adm2 = httpx.get(f"http://127.0.0.1:{admin_port}/api/ping", timeout=4.0)
+            assert r_adm2.status_code == 200
+
+        assert f"port {admin_port} is busy" not in caplog.text.lower()
+
+        # Verify logging handlers are never duplicated across restarts.
+        target_abs = str(test_log.resolve())
+        root_matches = [
+            h
+            for h in logging.getLogger("").handlers
+            if isinstance(h, logging.FileHandler)
+            and Path(getattr(h, "baseFilename", "")).resolve() == test_log.resolve()
+        ]
+        assert len(root_matches) == 1
+        for child_name in ("uvicorn", "uvicorn.error", "uvicorn.access", "fastapi", "nodecloud.tunnel"):
+            child_matches = [
+                h
+                for h in logging.getLogger(child_name).handlers
+                if isinstance(h, logging.FileHandler)
+                and str(Path(getattr(h, "baseFilename", "")).resolve()) == target_abs
+            ]
+            assert child_matches == []
+
+        marker = f"UNIQUE_TRAY_LOG_MARKER_{uuid.uuid4().hex}"
+        logging.getLogger("uvicorn.error").info(marker)
+        for h in root_matches:
+            h.flush()
+        lines = [line for line in test_log.read_text(encoding="utf-8").splitlines() if marker in line]
+        assert len(lines) == 1
+    finally:
+        ctrl.stop(timeout=5.0)
+        # Clean up test file handler added to root logger so pytest tmp cleanup succeeds on Windows.
+        root = logging.getLogger("")
+        for h in list(root.handlers):
+            if isinstance(h, logging.FileHandler) and Path(getattr(h, "baseFilename", "")).resolve() == test_log.resolve():
+                root.removeHandler(h)
+                h.close()
+        assert is_port_in_use(port) is False
+        assert is_port_in_use(admin_port) is False

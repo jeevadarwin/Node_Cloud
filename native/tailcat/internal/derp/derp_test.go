@@ -95,3 +95,25 @@ func TestFetchOrFallbackUsesLiveFirstAndFallsBackToGlobalMap(t *testing.T) {
 		t.Fatalf("expected multi-region fallback map, got %d region(s)", len(fbMap.Regions))
 	}
 }
+
+func TestDefaultMapConfigSharesMultiRegionFallbackCache(t *testing.T) {
+	c1 := DefaultMapConfig()
+	c2 := DefaultMapConfig()
+	if c1.URL != DefaultDERPMapURL || c2.URL != DefaultDERPMapURL {
+		t.Fatalf("unexpected DERP URLs: %q vs %q", c1.URL, c2.URL)
+	}
+	if c1.Cache == nil || c1.Cache != c2.Cache {
+		t.Fatal("expected DefaultMapConfig to return the same shared FallbackCache")
+	}
+	raw, _, _, ok := c1.Cache.Get(DefaultDERPMapURL)
+	if !ok || len(raw) == 0 {
+		t.Fatal("expected shared fallback cache to provide seeded multi-region DERP map")
+	}
+	var dm tailcfg.DERPMap
+	if err := json.Unmarshal(raw, &dm); err != nil {
+		t.Fatalf("unmarshal shared fallback map failed: %v", err)
+	}
+	if len(dm.Regions) <= 1 {
+		t.Fatalf("expected multi-region shared fallback map, got %d region(s)", len(dm.Regions))
+	}
+}

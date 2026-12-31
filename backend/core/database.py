@@ -27,8 +27,11 @@ def sql_path_prefix_clause(column: str, prefix: str, include_self: bool = True) 
 def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+    except sqlite3.OperationalError:
+        pass
     return conn
 
 
@@ -634,15 +637,27 @@ def init_db() -> None:
             conn.close()
 
 
+_WARNED_UNAVAILABLE_ROOTS: set[str] = set()
+
+
 def ensure_drive_roots() -> None:
-    """Create configured drive directories and Media folder if they do not exist."""
+    """Create configured drive directories and Media folder when the parent drive is mounted."""
     for name, raw_path in DRIVES.items():
+        warn_key = f"{name}:{raw_path}"
         try:
             root = Path(raw_path)
+            if root.anchor and not Path(root.anchor).exists():
+                if warn_key not in _WARNED_UNAVAILABLE_ROOTS:
+                    _WARNED_UNAVAILABLE_ROOTS.add(warn_key)
+                    print(f"[WARN] Drive '{name}' at '{raw_path}' is unavailable/unmounted; skipping initialization.")
+                continue
             root.mkdir(parents=True, exist_ok=True)
             (root / "Media").mkdir(parents=True, exist_ok=True)
+            _WARNED_UNAVAILABLE_ROOTS.discard(warn_key)
         except OSError as exc:
-            print(f"[WARN] Could not initialize drive '{name}' at '{raw_path}': {exc}")
+            if warn_key not in _WARNED_UNAVAILABLE_ROOTS:
+                _WARNED_UNAVAILABLE_ROOTS.add(warn_key)
+                print(f"[WARN] Could not initialize drive '{name}' at '{raw_path}': {exc}")
 
 
 init_db()

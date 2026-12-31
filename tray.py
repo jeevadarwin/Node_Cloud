@@ -53,6 +53,7 @@ try:
         DATA_DIR,
         SERVER_LOG_PATH,
         TRAY_ICONS_DIR,
+        set_live_tls_enabled,
         set_network_mode,
     )
     from backend.core.single_instance import (
@@ -79,23 +80,47 @@ STATUS_DOT_COLORS = {
 
 
 def _configure_file_logging() -> None:
-    """Attach UTF-8 file logging to data/server.log with SecretRedactingFilter."""
+    """Attach a single UTF-8 FileHandler on the root logger without duplicating child handlers."""
     SERVER_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    target_path = str(SERVER_LOG_PATH.resolve())
+    target_path = os.path.abspath(str(SERVER_LOG_PATH.resolve()))
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
-    for name in ("", "uvicorn", "uvicorn.error", "uvicorn.access", "fastapi"):
+    root_logger = logging.getLogger("")
+    root_logger.setLevel(logging.INFO)
+    root_handlers = [
+        h
+        for h in root_logger.handlers
+        if isinstance(h, logging.FileHandler)
+        and os.path.abspath(getattr(h, "baseFilename", "")) == target_path
+    ]
+    if not root_handlers:
+        fh = logging.FileHandler(target_path, encoding="utf-8")
+        fh.setFormatter(fmt)
+        root_logger.addHandler(fh)
+    elif len(root_handlers) > 1:
+        for extra in root_handlers[1:]:
+            root_logger.removeHandler(extra)
+            try:
+                extra.close()
+            except Exception:
+                pass
+
+    # Child loggers propagate to the root logger, so ensure none keep duplicate
+    # FileHandlers targeting the same log file.
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "fastapi", "nodecloud.tunnel"):
         logger = logging.getLogger(name)
         logger.setLevel(logging.INFO)
-        has_handler = any(
-            isinstance(h, logging.FileHandler)
-            and os.path.abspath(getattr(h, "baseFilename", "")) == target_path
-            for h in logger.handlers
-        )
-        if not has_handler and name in ("", "uvicorn", "uvicorn.access", "uvicorn.error"):
-            fh = logging.FileHandler(target_path, encoding="utf-8")
-            fh.setFormatter(fmt)
-            logger.addHandler(fh)
+        logger.propagate = True
+        for h in list(logger.handlers):
+            if (
+                isinstance(h, logging.FileHandler)
+                and os.path.abspath(getattr(h, "baseFilename", "")) == target_path
+            ):
+                logger.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
     install_log_redaction()
 
 
@@ -257,6 +282,8 @@ class ServerController:
         self._server_mutex: Optional[NamedMutex] = None
         self._thread: Optional[threading.Thread] = None
         self._server = None
+        self._local_admin_server = None
+        self._local_admin_port: Optional[int] = None
         self._state = "stopped"
         self._last_error = ""
         self._host, self._port = self._resolve_host_port()
@@ -344,7 +371,10 @@ class ServerController:
 
         _configure_file_logging()
         import uvicorn
-        from backend.app import app
+        from backend.app import app, install_windows_disconnect_noise_filter
+
+        set_live_tls_enabled(tls_enabled)
+        install_windows_disconnect_noise_filter()
 
         ready_event = threading.Event()
         startup_err: list[str] = []
@@ -355,6 +385,7 @@ class ServerController:
             "log_config": None,
             "access_log": True,
             "timeout_keep_alive": 45,
+            "timeout_graceful_shutdown": 1,
         }
         if tls_enabled:
             import ssl
@@ -377,6 +408,7 @@ class ServerController:
         def _worker() -> None:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            install_windows_disconnect_noise_filter(loop)
             try:
                 async def _serve_and_watch() -> None:
                     serve_task = loop.create_task(server.serve())
@@ -391,9 +423,13 @@ class ServerController:
                             log_config=None,
                             access_log=True,
                             timeout_keep_alive=45,
+                            timeout_graceful_shutdown=1,
                         )
                         local_admin_server = uvicorn.Server(local_admin_config)
                         local_admin_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+                        with self._lock:
+                            self._local_admin_server = local_admin_server
+                            self._local_admin_port = local_admin_port
                         local_admin_task = loop.create_task(local_admin_server.serve())
                     elif tls_enabled:
                         logging.getLogger(__name__).warning(
@@ -402,6 +438,9 @@ class ServerController:
                         )
                     while not server.started and not serve_task.done():
                         await asyncio.sleep(0.05)
+                    if local_admin_server is not None and local_admin_task is not None:
+                        while not local_admin_server.started and not local_admin_task.done() and not serve_task.done():
+                            await asyncio.sleep(0.05)
                     if server.started:
                         scheme = "https" if tls_enabled else "http"
                         self._emit_state(
@@ -415,10 +454,16 @@ class ServerController:
                                 local_admin_port,
                             )
                         ready_event.set()
-                    await serve_task
-                    if local_admin_server is not None and local_admin_task is not None:
-                        local_admin_server.should_exit = True
-                        await local_admin_task
+                    try:
+                        await serve_task
+                    finally:
+                        if local_admin_server is not None:
+                            local_admin_server.should_exit = True
+                        if local_admin_task is not None:
+                            try:
+                                await local_admin_task
+                            except Exception:
+                                pass
 
                 loop.run_until_complete(_serve_and_watch())
             except BaseException as exc:
@@ -441,9 +486,12 @@ class ServerController:
                 with self._lock:
                     if self._server is server:
                         self._server = None
+                    self._local_admin_server = None
+                    self._local_admin_port = None
                     if self._server_mutex is not None:
                         self._server_mutex.release()
                         self._server_mutex = None
+                set_live_tls_enabled(None)
                 if startup_err:
                     self._emit_state("error", startup_err[0], f"Server error: {startup_err[0]}")
                 elif self.state != "stopped":
@@ -467,8 +515,18 @@ class ServerController:
     def stop(self, timeout: float = 5.0) -> None:
         with self._lock:
             server = self._server
+            local_admin_server = self._local_admin_server
             thread = self._thread
-            if server is None and (thread is None or not thread.is_alive()):
+            ports_to_wait = [
+                p
+                for p in (self._port, self._local_admin_port)
+                if isinstance(p, int) and p > 0
+            ]
+            if (
+                server is None
+                and local_admin_server is None
+                and (thread is None or not thread.is_alive())
+            ):
                 if self._server_mutex is not None:
                     self._server_mutex.release()
                     self._server_mutex = None
@@ -476,16 +534,34 @@ class ServerController:
                 return
             if server is not None:
                 server.should_exit = True
+            if local_admin_server is not None:
+                local_admin_server.should_exit = True
 
         if thread is not None and thread.is_alive():
-            thread.join(timeout=timeout)
+            half_wait = max(0.5, timeout * 0.6)
+            thread.join(timeout=half_wait)
+            if thread.is_alive():
+                if server is not None:
+                    server.force_exit = True
+                if local_admin_server is not None:
+                    local_admin_server.force_exit = True
+                thread.join(timeout=max(0.5, timeout - half_wait))
+
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if not any(is_port_in_use(p) for p in ports_to_wait):
+                break
+            time.sleep(0.05)
 
         with self._lock:
             self._server = None
+            self._local_admin_server = None
+            self._local_admin_port = None
             self._thread = None
             if self._server_mutex is not None:
                 self._server_mutex.release()
                 self._server_mutex = None
+        set_live_tls_enabled(None)
         self._stop_tunnel_safe()
         self._emit_state("stopped", "", "Server disconnected")
 

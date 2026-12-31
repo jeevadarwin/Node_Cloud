@@ -141,6 +141,7 @@ void main() {
     () async {
       const address = 'tcEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE';
       final forwarder = MockTailcatForwarder(port: 43215);
+      var allowRecovery = false;
       final manager = EndpointManager(
         localBaseUrl: 'http://192.168.1.3:8000',
         tailcatForwarder: forwarder,
@@ -148,8 +149,8 @@ void main() {
         isOnWifiFn: () async => false,
         clientFactory: () => MockClient((request) async {
           if (request.url.host == '127.0.0.1' && request.url.port == 43215) {
-            // Fail on initial start (starts == 1), succeed after restart (starts >= 2)
-            if (forwarder.starts >= 2) {
+            // Only succeed once server is back online (allowRecovery == true)
+            if (allowRecovery && forwarder.starts >= 3) {
               return http.Response(
                 jsonEncode({'ok': true, 'server_id': 'server-1'}),
                 200,
@@ -166,11 +167,182 @@ void main() {
       expect(forwarder.starts, 1);
 
       expect(await manager.refreshRoute(), RouteMode.offline);
+      allowRecovery = true;
       expect(await manager.refreshRouteOnResume(), RouteMode.online);
-      expect(forwarder.stops, greaterThanOrEqualTo(1));
-      expect(forwarder.starts, 2);
+      expect(forwarder.stops, greaterThanOrEqualTo(2));
+      expect(forwarder.starts, 3);
       expect(manager.activeBaseUrl, 'http://127.0.0.1:43215');
       manager.dispose();
     },
   );
+
+  test(
+    'EndpointManager restarts Tailcat forwarder whenever online health probe fails before going Offline',
+    () async {
+      const address = 'tcFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF';
+      final forwarder = MockTailcatForwarder(port: 43216);
+      var allowSuccess = false;
+      final manager = EndpointManager(
+        localBaseUrl: 'http://192.168.1.3:8000',
+        tailcatForwarder: forwarder,
+        expectedServerId: 'server-1',
+        isOnWifiFn: () async => false,
+        clientFactory: () => MockClient((request) async {
+          if (request.url.host == '127.0.0.1' && request.url.port == 43216) {
+            // Only succeed after forwarder.reconnect()/restart increments starts past 1
+            if (allowSuccess && forwarder.starts >= 2) {
+              return http.Response(
+                jsonEncode({'ok': true, 'server_id': 'server-1'}),
+                200,
+              );
+            }
+          }
+          return http.Response('offline', 503);
+        }),
+      );
+      await manager.saveConfig(
+        tailcatAddressValue: address,
+        preference: RoutePreference.onlineOnly,
+      );
+      expect(forwarder.starts, 1);
+
+      // Simulate server restart: online probe fails once, triggers forwarder restart,
+      // and succeeds cleanly on the very next probe without requiring force-close.
+      allowSuccess = true;
+      expect(await manager.refreshRoute(), RouteMode.online);
+      expect(forwarder.reconnects, greaterThanOrEqualTo(1));
+      expect(forwarder.starts, greaterThanOrEqualTo(2));
+      expect(manager.activeBaseUrl, 'http://127.0.0.1:43216');
+      manager.dispose();
+    },
+  );
+
+  test('upgrades http localUrl to https when tlsFingerprint is present', () {
+    final nc1 = PairingTokenParser.parse(
+      _nc1({
+        'v': 1,
+        't': 'device-token',
+        'l': 'http://192.168.43.10:8000',
+        'f': 'AB' * 32,
+      }),
+    );
+    expect(nc1.localUrl, 'https://192.168.43.10:8000');
+
+    final legacyJson = PairingTokenParser.parse(
+      jsonEncode({
+        'token': 'device-token',
+        'local_url': 'http://192.168.43.10:8000',
+        'tls_fingerprint': 'CD' * 32,
+      }),
+    );
+    expect(legacyJson.localUrl, 'https://192.168.43.10:8000');
+  });
+
+  test(
+    'Auto mode still probes private hotspot LAN URL when Wi-Fi client mode is off',
+    () async {
+      const address = 'tcGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG';
+      final forwarder = MockTailcatForwarder(port: 43218);
+      var bindCalls = 0;
+      var lanProbes = 0;
+      final manager = EndpointManager(
+        localBaseUrl: 'https://192.168.43.5:8000',
+        tailcatForwarder: forwarder,
+        expectedServerId: 'server-hotspot',
+        isOnWifiFn: () async => false, // Mobile Hotspot reports non-Wi-Fi
+        bindWifiFn: () async {
+          bindCalls++;
+          return true;
+        },
+        clientFactory: () => MockClient((request) async {
+          if (request.url.host == '192.168.43.5' &&
+              request.url.path == '/api/health') {
+            lanProbes++;
+            return http.Response(
+              jsonEncode({'ok': true, 'server_id': 'server-hotspot'}),
+              200,
+            );
+          }
+          return http.Response('offline', 503);
+        }),
+      );
+      await manager.saveConfig(
+        tailcatAddressValue: address,
+        preference: RoutePreference.auto,
+      );
+      expect(await manager.refreshRoute(force: true), RouteMode.lan);
+      expect(lanProbes, 1);
+      expect(bindCalls, 0);
+      expect(manager.activeBaseUrl, 'https://192.168.43.5:8000');
+      manager.dispose();
+    },
+  );
+
+  test(
+    'Slow Tailcat reconnect does not block forced LAN probe in Auto mode',
+    () async {
+      const address = 'tcHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH';
+      final slowForwarder = _SlowReconnectMockForwarder(
+        port: 43219,
+        reconnectDelay: const Duration(milliseconds: 500),
+      );
+      var lanReachable = false;
+      final manager = EndpointManager(
+        localBaseUrl: 'https://192.168.43.5:8000',
+        tailcatForwarder: slowForwarder,
+        expectedServerId: 'server-fast-lan',
+        lanTimeout: const Duration(milliseconds: 120),
+        onlineTimeout: const Duration(milliseconds: 600),
+        isOnWifiFn: () async => true,
+        bindWifiFn: () async => true,
+        unbindNetworkFn: () async {},
+        clientFactory: () => MockClient((request) async {
+          if (request.url.host == '192.168.43.5') {
+            if (lanReachable) {
+              return http.Response(
+                jsonEncode({'ok': true, 'server_id': 'server-fast-lan'}),
+                200,
+              );
+            }
+            return http.Response('offline', 503);
+          }
+          return http.Response('tailcat offline', 503);
+        }),
+      );
+      await manager.saveConfig(
+        tailcatAddressValue: address,
+        preference: RoutePreference.auto,
+      );
+
+      // Start a refresh that will stall inside Tailcat reconnect, then bring LAN up
+      // and call refreshRoute(force: true); forced LAN must succeed rapidly without waiting.
+      final slowFuture = manager.refreshRoute();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      lanReachable = true;
+      final sw = Stopwatch()..start();
+      final fastMode = await manager.refreshRoute(force: true);
+      sw.stop();
+
+      expect(fastMode, RouteMode.lan);
+      expect(manager.activeBaseUrl, 'https://192.168.43.5:8000');
+      expect(sw.elapsedMilliseconds, lessThan(350));
+      await slowFuture;
+      expect(manager.routeMode, RouteMode.lan);
+      manager.dispose();
+    },
+  );
+}
+
+class _SlowReconnectMockForwarder extends MockTailcatForwarder {
+  final Duration reconnectDelay;
+  _SlowReconnectMockForwarder({
+    required super.port,
+    required this.reconnectDelay,
+  });
+
+  @override
+  Future<bool> reconnect() async {
+    await Future<void>.delayed(reconnectDelay);
+    return super.reconnect();
+  }
 }

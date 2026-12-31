@@ -2,7 +2,7 @@ import ssl
 import sys
 import threading
 
-from backend.core.config import MTLS_ENABLED, SERVER_HOST, SERVER_LOG_PATH, SERVER_PORT, TLS_ENABLED
+from backend.core.config import MTLS_ENABLED, SERVER_HOST, SERVER_LOG_PATH, SERVER_PORT, TLS_ENABLED, set_live_tls_enabled
 from backend.core.single_instance import SERVER_MUTEX_NAME, NamedMutex, is_port_in_use
 
 if __name__ == "__main__":
@@ -25,14 +25,17 @@ if __name__ == "__main__":
 
         import uvicorn
 
-        from backend.app import app
+        from backend.app import app, install_windows_disconnect_noise_filter
         from backend.core.auth import install_log_redaction
 
         install_log_redaction()
+        install_windows_disconnect_noise_filter()
+        set_live_tls_enabled(TLS_ENABLED)
         uvicorn_kwargs = {
             "host": SERVER_HOST,
             "port": SERVER_PORT,
             "timeout_keep_alive": 45,
+            "timeout_graceful_shutdown": 1,
         }
         if TLS_ENABLED:
             from backend.core.tls import ensure_local_ca, ensure_tls_certificate
@@ -67,6 +70,7 @@ if __name__ == "__main__":
                             host="127.0.0.1",
                             port=local_admin_port,
                             timeout_keep_alive=45,
+                            timeout_graceful_shutdown=1,
                         )
                     except Exception as exc:
                         print(f"[WARN] Local HTTP admin listener stopped: {exc}")

@@ -1772,7 +1772,7 @@ class AudioController extends ChangeNotifier {
     await streamCache.downloadAndCache(
       key,
       rawUri,
-      client: api.httpClient,
+      client: api.mediaHttpClient,
       headers: api.authHeaders,
       signedHeadersProvider: (m, u) => api.buildSignedHeaders(m, u),
       isCancelled: () => _disposed || seq != _playSeq,

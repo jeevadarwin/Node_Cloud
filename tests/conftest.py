@@ -1,5 +1,9 @@
+import atexit
 import json
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -8,6 +12,12 @@ from fastapi.testclient import TestClient
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
+
+_PYTEST_BOOT_DIR = Path(tempfile.mkdtemp(prefix="nodecloud_pytest_boot_"))
+atexit.register(lambda: shutil.rmtree(_PYTEST_BOOT_DIR, ignore_errors=True))
+os.environ.setdefault("SERVER_DB_PATH", str(_PYTEST_BOOT_DIR / "boot_media.db"))
+os.environ.setdefault("SERVER_CONFIG_PATH", str(_PYTEST_BOOT_DIR / "boot_config.json"))
+os.environ.setdefault("SERVER_SECRET_PATH", str(_PYTEST_BOOT_DIR / "boot_secret.json"))
 
 import backend.core.auth as auth_mod
 import backend.core.config as cfg_mod

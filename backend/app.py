@@ -1,4 +1,6 @@
+import asyncio
 import gzip
+import logging
 import threading
 import time
 
@@ -17,7 +19,8 @@ from backend.core.config import (
     get_cors_allowed_origins,
     set_tunnel_config,
 )
-from backend.core.database import ensure_drive_roots, init_db
+from backend.core.database import _db_lock, ensure_drive_roots, get_db, init_db
+from books import init_books_db
 from backend.routers import (
     admin,
     auth as auth_router,
@@ -52,9 +55,81 @@ from backend.services.trash import process_pending_purges, purge_expired_trash
 from backend.services.tunnel import tunnel_manager
 from backend.services.uploads import purge_expired_upload_sessions, purge_stale_upload_temps
 
-init_db()
-ensure_drive_roots()
+_DB_READY_EVENT = threading.Event()
+
+
+def ensure_database_ready() -> None:
+    """Ensure all database tables and migrations finish before background workers start."""
+    init_db()
+    init_books_db(get_db, _db_lock)
+    ensure_drive_roots()
+    _DB_READY_EVENT.set()
+
+
+class _BenignSocketNoiseFilter(logging.Filter):
+    _NOISY_PATTERNS = (
+        "winerror 64",
+        "winerror 995",
+        "winerror 10053",
+        "winerror 10054",
+        "specified network name is no longer available",
+        "connectionreseterror",
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = str(record.getMessage() or "").lower()
+            if any(p in msg for p in self._NOISY_PATTERNS):
+                return False
+            if record.exc_info and record.exc_info[1] is not None:
+                exc = record.exc_info[1]
+                if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+                    return False
+                if getattr(exc, "winerror", None) in {64, 995, 10053, 10054}:
+                    return False
+        except Exception:
+            pass
+        return True
+
+
+def install_windows_disconnect_noise_filter(loop: object = None) -> None:
+    """Suppress benign Windows client disconnect/reset noise on asyncio loops and loggers."""
+    alog = logging.getLogger("asyncio")
+    if not any(isinstance(f, _BenignSocketNoiseFilter) for f in alog.filters):
+        alog.addFilter(_BenignSocketNoiseFilter())
+
+    if loop is None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+    if loop is None or getattr(loop, "_nodecloud_disconnect_guard", False):
+        return
+
+    prev_handler = loop.get_exception_handler()
+
+    def _safe_handler(target_loop, context):
+        exc = context.get("exception")
+        if exc is not None:
+            if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+                return
+            if getattr(exc, "winerror", None) in {64, 995, 10053, 10054}:
+                return
+        msg = str(context.get("message") or "").lower()
+        if any(p in msg for p in _BenignSocketNoiseFilter._NOISY_PATTERNS):
+            return
+        if prev_handler is not None:
+            prev_handler(target_loop, context)
+        else:
+            target_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_safe_handler)
+    setattr(loop, "_nodecloud_disconnect_guard", True)
+
+
+ensure_database_ready()
 install_log_redaction()
+install_windows_disconnect_noise_filter()
 
 app = FastAPI(title="Home Server")
 
@@ -222,6 +297,10 @@ app.include_router(uploads.router)
 def _start_background_scan() -> None:
     import logging
 
+    # Ensure full schema/migrations finish synchronously and install asyncio disconnect filter.
+    ensure_database_ready()
+    install_windows_disconnect_noise_filter()
+
     _backup_logger = logging.getLogger("nodecloud.backup")
 
     def _run_db_backup() -> None:
@@ -271,6 +350,8 @@ def _start_background_scan() -> None:
             pass
 
     def _sequential_startup_worker() -> None:
+        # Wait until database migrations are guaranteed complete before any scanner starts.
+        _DB_READY_EVENT.wait(timeout=10.0)
         # Yield briefly so Uvicorn accepts /api/ping and /api/dashboard immediately
         time.sleep(2.0)
         for fn in (

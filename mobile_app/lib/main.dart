@@ -226,6 +226,9 @@ class _CloudShellState extends State<CloudShell> with WidgetsBindingObserver {
   List<dynamic> _activeDownloadJobs = [];
   Timer? _downloadPollTimer;
 
+  String _lastObservedBaseUrl = '';
+  bool _endpointRefreshQueued = false;
+
   @override
   void initState() {
     super.initState();
@@ -237,6 +240,7 @@ class _CloudShellState extends State<CloudShell> with WidgetsBindingObserver {
       offlineMusic: _offlineMusic,
     );
     _audio.addListener(_onAudioChanged);
+    _api.endpointManager.addListener(_onEndpointChanged);
     _skippedSub = _audio.skippedNoticeStream.listen((msg) {
       if (mounted) _showSnack(msg);
     });
@@ -275,6 +279,28 @@ class _CloudShellState extends State<CloudShell> with WidgetsBindingObserver {
       _showSnack(notice);
     }
     setState(() {});
+  }
+
+  void _onEndpointChanged() {
+    if (!mounted) return;
+    final nextBase = _api.baseUrl;
+    final baseChanged = nextBase != _lastObservedBaseUrl;
+    _lastObservedBaseUrl = nextBase;
+    if (baseChanged && _error != null && !_authError && !_signatureError) {
+      _error = 'Offline or unreachable: $nextBase';
+    }
+    setState(() {});
+    if ((baseChanged || _error != null) &&
+        _api.endpointManager.isOnlineRoute &&
+        !_loading &&
+        !_endpointRefreshQueued) {
+      _endpointRefreshQueued = true;
+      unawaited(
+        _refreshAll().whenComplete(() {
+          _endpointRefreshQueued = false;
+        }),
+      );
+    }
   }
 
   Future<void> _init() async {
@@ -807,7 +833,7 @@ class _CloudShellState extends State<CloudShell> with WidgetsBindingObserver {
           body: fname,
           progress: ((i / ids.length) * 100).round(),
         );
-        final resp = await _api.httpClient.get(
+        final resp = await _api.mediaHttpClient.get(
           Uri.parse(_api.photoFullUrl(pid)),
           headers: _api.authHeaders,
         );
@@ -1198,6 +1224,7 @@ class _CloudShellState extends State<CloudShell> with WidgetsBindingObserver {
     _authSub?.cancel();
     _downloadPollTimer?.cancel();
     _photosScrollCtrl.dispose();
+    _api.endpointManager.removeListener(_onEndpointChanged);
     _audio.removeListener(_onAudioChanged);
     _audio.dispose();
     super.dispose();

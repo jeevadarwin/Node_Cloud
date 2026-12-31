@@ -41,11 +41,17 @@ def _get_tunnel_logger() -> logging.Logger:
     logger.setLevel(logging.INFO)
     if not any(isinstance(f, SecretRedactingFilter) for f in logger.filters):
         logger.addFilter(SecretRedactingFilter())
-    if not logger.handlers:
+    target_path = os.path.abspath(str(cfg_mod.SERVER_LOG_PATH.resolve()))
+    root_has_same_file = any(
+        isinstance(h, logging.FileHandler)
+        and os.path.abspath(getattr(h, "baseFilename", "")) == target_path
+        for h in logging.getLogger("").handlers
+    )
+    if not root_has_same_file and not logger.handlers:
         try:
             cfg_mod.LOGS_DIR.mkdir(parents=True, exist_ok=True)
             handler = RotatingFileHandler(
-                cfg_mod.SERVER_LOG_PATH,
+                target_path,
                 maxBytes=5 * 1024 * 1024,
                 backupCount=2,
                 encoding="utf-8",
